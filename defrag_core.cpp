@@ -12,6 +12,7 @@
 #include <mutex>
 #include <spawn.h>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -122,8 +123,10 @@ public:
 // Temporary files are created as "." + filename + suffix + "XXXXXX" beside
 // the source. Refuse up front when that name would exceed NAME_MAX instead
 // of failing later inside mkstemp with a cryptic error.
-static bool temp_pattern_fits(const std::string& filename, const char* suffix) {
-    const size_t needed = 1 + filename.size() + std::strlen(suffix) + 6;
+// suffix is a string_view so its length is bounded by construction; no
+// strlen is ever run over a possibly unterminated pointer (cpp:S5813).
+static bool temp_pattern_fits(const std::string& filename, std::string_view suffix) {
+    const size_t needed = 1 + filename.size() + suffix.size() + 6;
     return needed <= static_cast<size_t>(NAME_MAX);
 }
 
