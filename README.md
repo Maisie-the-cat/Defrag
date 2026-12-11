@@ -26,18 +26,44 @@ Defragmentation may change file layout and should be used only with a current ba
 ```bash
 make
 make test
+make check
 ```
 
-The `make test` target runs focused tests for content preservation, the old temporary-name collision case, refusal to replace multiply-linked files, and safe XFS utility invocation.
+The `make test` target runs focused tests for content preservation, the old temporary-name collision case, refusal to replace multiply-linked files, safe XFS utility invocation, sparse-file preservation, the generic fallback entry point, long filenames near `NAME_MAX`, and `--check` analysis. Tests use explicit checks that print a `FAIL` message and exit non-zero, not `assert()` (which disappears under `-DNDEBUG`).
+
+The `make check` target (`sanitizers` is an alias) rebuilds both test suites with AddressSanitizer and UndefinedBehaviorSanitizer, with leak detection enabled, and runs them.
 
 ## Usage
 
 ```bash
 ./defrag /path/to/file
 ./defrag /path/to/directory
+./defrag --check /path/to/file
+./defrag --recursive /path/to/directory
+./defrag --verbose /path/to/file
+./defrag --help
+./defrag --version
 ```
 
-The program scans directories recursively. Press `q` to leave the UI; an in-progress file operation is allowed to finish before the program exits.
+The program scans directories recursively. Press `q` to leave the UI; an in-progress file operation is allowed to finish before the program exits. Cancellation requests are honoured between files, and the UI shows overall progress across the whole scan.
+
+### Flags
+
+- `--check`, `-c`: analyse fragmentation only and report the extent count and block total, without defragmenting.
+- `--recursive`, `-r`: process directories recursively. This is the default behaviour for directories.
+- `--verbose`, `-v`: enable verbose logging of what is being done and why a step failed.
+- `--help`, `-h`: display usage information and exit.
+- `--version`: display the program version and exit.
+
+### Exit codes
+
+- `0`: success — all requested files were processed (or, with `--check`, analysed) without error.
+- `1`: failure or cancellation — at least one file could not be processed, or the run was cancelled before completing.
+- `2`: usage error — unknown flag, missing path, or other invalid invocation.
+
+### Generic fallback behaviour
+
+When no native defragmentation interface applies to a file's filesystem (for example JFS, FAT, NTFS, or any filesystem without a dedicated handler), the tool falls back to a same-directory copy-and-rename: it copies the file to a temporary file beside the original, preserving permissions, ownership, timestamps and extended attributes, then atomically renames it over the original. The copy preserves sparse files (holes stay holes), uses `fallocate` where supported, and copies data efficiently (`copy_file_range` where available, with a 1 MiB buffer). The fallback refuses symlinks, non-regular files, and files with multiple hard links, and refuses to replace the original if the source changes during the copy. If the filename is so long that the temporary name (`.<name>.defrag-XXXXXX`) would exceed `NAME_MAX`, the operation fails cleanly and the original is left untouched. The fallback does not guarantee contiguous allocation or reduced fragmentation — it is a best-effort layout refresh, and on filesystems with a native handler the native path is tried first.
 
 ## License
 
