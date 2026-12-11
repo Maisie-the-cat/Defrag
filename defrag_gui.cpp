@@ -1,17 +1,30 @@
 #include <ncurses.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <csignal>
+#include <cstdint>
 #include <filesystem>
 #include <iostream>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
+
+#include <sys/stat.h>
 
 namespace DefragCore {
     long get_fs_type(const std::filesystem::path& path);
     std::string get_fs_name(long type);
     bool defragment_file(const std::filesystem::path& path, void (*progress_callback)(int, int, const std::string&));
+    bool analyze_file(const std::filesystem::path& path, std::uint64_t& extent_count, std::uint64_t& total_blocks);
+    void set_verbose(bool v);
+    void log_error(const std::string& msg);
+    void log_warning(const std::string& msg);
+    void log_info(const std::string& msg);
 }
 
 namespace fs = std::filesystem;
@@ -19,14 +32,30 @@ namespace {
 constexpr int HEADER_HEIGHT = 3;
 constexpr int STATUS_HEIGHT = 5;
 constexpr int LEGEND_HEIGHT = 3;
+constexpr const char* kVersion = "defrag 0.1.0";
 enum ColorPair { DEFAULT_PAIR = 1, HIGHLIGHT_PAIR, FRAGMENTED_PAIR, BORDER_PAIR, ACTIVE_PAIR };
+
+// Set by 'q'/'Q' in the UI loop and by SIGINT/SIGTERM. The worker checks it
+// between files (and while collecting) and stops after the current file.
+std::atomic<bool> cancel_requested{false};
+bool g_ncurses_active = false;
+std::string g_target;
 
 struct UiState {
     std::mutex mutex;
-    int progress = 0;
+    int progress = 0;          // per-file percent, 0-100
+    int overall_progress = 0;  // overall percent, bytes processed / total bytes
     std::string status = "Initializing...";
     std::string file;
     bool done = false;
+    bool last_failed = false;
+    std::uint64_t processed = 0;
+    std::uint64_t succeeded = 0;
+    std::uint64_t failed = 0;
+    std::uint64_t skipped = 0;
+    std::uint64_t total_bytes = 0;
+    std::uint64_t bytes_before_current = 0;
+    std::uint64_t current_file_size = 0;
 } state;
 
 WINDOW *header_win = nullptr, *map_win = nullptr, *status_win = nullptr, *legend_win = nullptr;
@@ -37,8 +66,16 @@ void set_status(const std::string& status, const std::string& file = {}) {
     if (!file.empty()) state.file = file;
 }
 
+void set_status_failed(const std::string& status, const std::string& file = {}) {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.status = status;
+    state.last_failed = true;
+    if (!file.empty()) state.file = file;
+}
+
 void init_ncurses() {
     initscr();
+    g_ncurses_active = true;
     cbreak();
     noecho();
     keypad(stdscr, TRUE);
@@ -54,11 +91,19 @@ void init_ncurses() {
     clear();
 }
 
+void destroy_windows() {
+    if (header_win) { delwin(header_win); header_win = nullptr; }
+    if (map_win) { delwin(map_win); map_win = nullptr; }
+    if (status_win) { delwin(status_win); status_win = nullptr; }
+    if (legend_win) { delwin(legend_win); legend_win = nullptr; }
+}
+
 void create_windows() {
     int max_y, max_x;
     getmaxyx(stdscr, max_y, max_x);
     if (max_y < HEADER_HEIGHT + STATUS_HEIGHT + LEGEND_HEIGHT + 3 || max_x < 20) {
         endwin();
+        g_ncurses_active = false;
         throw std::runtime_error("Terminal too small; resize to at least 20 columns and 14 rows.");
     }
     header_win = newwin(HEADER_HEIGHT, max_x, 0, 0);
@@ -68,7 +113,19 @@ void create_windows() {
     for (WINDOW* win : {header_win, map_win, status_win, legend_win}) wbkgd(win, COLOR_PAIR(DEFAULT_PAIR));
 }
 
+// Resize handler: only recreate when the terminal is big enough; otherwise
+// keep the old windows rather than destroying the UI with stale sizes.
+bool recreate_windows() {
+    int max_y, max_x;
+    getmaxyx(stdscr, max_y, max_x);
+    if (max_y < HEADER_HEIGHT + STATUS_HEIGHT + LEGEND_HEIGHT + 3 || max_x < 20) return false;
+    destroy_windows();
+    create_windows();
+    return true;
+}
+
 void draw_header(const std::string& target) {
+    if (!header_win) return;
     werase(header_win);
     wattron(header_win, COLOR_PAIR(BORDER_PAIR));
     box(header_win, 0, 0);
@@ -80,69 +137,121 @@ void draw_header(const std::string& target) {
 }
 
 void draw_legend() {
+    if (!legend_win) return;
     werase(legend_win);
     wattron(legend_win, COLOR_PAIR(BORDER_PAIR));
     box(legend_win, 0, 0);
     wattroff(legend_win, COLOR_PAIR(BORDER_PAIR));
-    mvwaddstr(legend_win, 1, 2, "Progress map: completed files highlighted; q exits after processing");
+    mvwaddstr(legend_win, 1, 2, "Progress map: completed files highlighted; q cancels after current file");
 }
 
+// Redraw the map with runs, not per-cell attron/division-mod: precompute the
+// inner size once, then draw each row as at most two mvwhline runs.
 void draw_map(int progress) {
+    if (!map_win) return;
     werase(map_win);
     wattron(map_win, COLOR_PAIR(BORDER_PAIR));
     box(map_win, 0, 0);
     wattroff(map_win, COLOR_PAIR(BORDER_PAIR));
-    const int height = getmaxy(map_win), width = getmaxx(map_win);
-    const int usable = std::max(0, (height - 2) * (width - 2));
+    const int height = getmaxy(map_win);
+    const int width = getmaxx(map_win);
+    const int inner_w = std::max(0, width - 2);
+    const int inner_h = std::max(0, height - 2);
+    if (inner_w == 0 || inner_h == 0) return;
+    const int usable = inner_h * inner_w;
     const int filled = usable * std::clamp(progress, 0, 100) / 100;
-    for (int i = 0; i < usable; ++i) {
-        const int y = i / std::max(1, width - 2) + 1;
-        const int x = i % std::max(1, width - 2) + 1;
-        wattron(map_win, COLOR_PAIR(i < filled ? HIGHLIGHT_PAIR : DEFAULT_PAIR));
-        mvwaddch(map_win, y, x, i < filled ? ' ' : '.');
+    for (int y = 0; y < inner_h; ++y) {
+        const int row_start = y * inner_w;
+        const int row_filled = std::clamp(filled - row_start, 0, inner_w);
+        if (row_filled > 0) {
+            wattron(map_win, COLOR_PAIR(HIGHLIGHT_PAIR));
+            mvwhline(map_win, y + 1, 1, ' ', row_filled);
+            wattroff(map_win, COLOR_PAIR(HIGHLIGHT_PAIR));
+        }
+        if (row_filled < inner_w) {
+            wattron(map_win, COLOR_PAIR(DEFAULT_PAIR));
+            mvwhline(map_win, y + 1, 1 + row_filled, '.', inner_w - row_filled);
+            wattroff(map_win, COLOR_PAIR(DEFAULT_PAIR));
+        }
     }
 }
 
 void draw_status() {
-    UiState snapshot;
+    if (!status_win) return;
+    int progress = 0;
+    int overall = 0;
+    std::string status_text;
+    std::string file_text;
+    bool last_failed = false;
+    std::uint64_t processed = 0, succeeded = 0, failed = 0, skipped = 0;
     {
         std::lock_guard<std::mutex> lock(state.mutex);
-        snapshot.progress = state.progress;
-        snapshot.status = state.status;
-        snapshot.file = state.file;
+        progress = state.progress;
+        overall = state.overall_progress;
+        status_text = state.status;
+        file_text = state.file;
+        last_failed = state.last_failed;
+        processed = state.processed;
+        succeeded = state.succeeded;
+        failed = state.failed;
+        skipped = state.skipped;
     }
     werase(status_win);
     wattron(status_win, COLOR_PAIR(BORDER_PAIR));
     box(status_win, 0, 0);
     wattroff(status_win, COLOR_PAIR(BORDER_PAIR));
     const int width = getmaxx(status_win) - 4;
-    mvwaddnstr(status_win, 1, 2, ("Status: " + snapshot.status).c_str(), width);
-    mvwaddnstr(status_win, 2, 2, ("File: " + snapshot.file).c_str(), width);
-    mvwprintw(status_win, 3, 2, "Progress: %d%%", snapshot.progress);
+    // FRAGMENTED_PAIR: the status line turns red when the last file failed.
+    if (last_failed) wattron(status_win, COLOR_PAIR(FRAGMENTED_PAIR));
+    mvwaddnstr(status_win, 1, 2, ("Status: " + status_text).c_str(), width);
+    if (last_failed) wattroff(status_win, COLOR_PAIR(FRAGMENTED_PAIR));
+    mvwaddnstr(status_win, 2, 2, ("File: " + file_text).c_str(), width);
+    mvwprintw(status_win, 3, 2, "Progress: %d%%  Overall: %d%%  (%llu processed, %llu ok, %llu failed, %llu skipped)",
+              progress, overall,
+              static_cast<unsigned long long>(processed),
+              static_cast<unsigned long long>(succeeded),
+              static_cast<unsigned long long>(failed),
+              static_cast<unsigned long long>(skipped));
 }
 
-void update_ui() {
-    int progress;
+// Only redraw the map when progress actually changes; the status window is
+// cheap and is redrawn every tick. `force` (e.g. after a resize) resets the
+// remembered progress so the map is drawn again.
+void update_ui(bool force = false) {
+    static int last_drawn_progress = -1;
+    static int last_drawn_overall = -1;
+    int progress = 0;
+    int overall = 0;
     {
         std::lock_guard<std::mutex> lock(state.mutex);
         progress = state.progress;
+        overall = state.overall_progress;
     }
-    draw_map(progress);
+    if (force) {
+        last_drawn_progress = -1;
+        last_drawn_overall = -1;
+    }
+    // The map shows overall progress, so redraw it when either changes.
+    if (progress != last_drawn_progress || overall != last_drawn_overall) {
+        draw_map(overall);
+        last_drawn_progress = progress;
+        last_drawn_overall = overall;
+    }
     draw_status();
     draw_legend();
-    wnoutrefresh(header_win);
-    wnoutrefresh(map_win);
-    wnoutrefresh(status_win);
-    wnoutrefresh(legend_win);
+    if (header_win) wnoutrefresh(header_win);
+    if (map_win) wnoutrefresh(map_win);
+    if (status_win) wnoutrefresh(status_win);
+    if (legend_win) wnoutrefresh(legend_win);
     doupdate();
 }
 
 void cleanup_ncurses() {
-    if (header_win) delwin(header_win);
-    if (map_win) delwin(map_win);
-    if (status_win) delwin(status_win);
-    if (legend_win) delwin(legend_win);
-    endwin();
+    destroy_windows();
+    if (g_ncurses_active) {
+        endwin();
+        g_ncurses_active = false;
+    }
 }
 
 void progress_callback_ui(int current, int total, const std::string& filename) {
@@ -150,58 +259,308 @@ void progress_callback_ui(int current, int total, const std::string& filename) {
     state.progress = total > 0 ? std::clamp((current * 100) / total, 0, 100) : 0;
     state.file = filename;
     state.status = "Defragmenting...";
+    state.last_failed = false;
+    if (state.total_bytes > 0 && total > 0) {
+        const std::uint64_t done_in_file =
+            state.current_file_size * static_cast<std::uint64_t>(std::clamp(current, 0, total)) /
+            static_cast<std::uint64_t>(total);
+        state.overall_progress = static_cast<int>(
+            std::clamp((state.bytes_before_current + done_in_file) * 100 / state.total_bytes,
+                       static_cast<std::uint64_t>(0), static_cast<std::uint64_t>(100)));
+    } else {
+        state.overall_progress = state.progress;
+    }
+}
+
+bool is_temp_file(const fs::path& path) {
+    const std::string name = path.filename().string();
+    if (name.empty() || name[0] != '.') return false;
+    return name.find(".defrag-") != std::string::npos || name.find(".donor-") != std::string::npos;
+}
+
+// Record (st_dev, st_ino) for a path; returns false when the file was already
+// visited (e.g. reached via a second hard link / symlink target) or cannot
+// be stat'ed. Callers only add regular, non-symlink files.
+bool mark_visited(const fs::path& path, std::set<std::pair<dev_t, ino_t>>& visited) {
+    struct stat st {};
+    if (::stat(path.c_str(), &st) != 0) return false;
+    return visited.insert({st.st_dev, st.st_ino}).second;
+}
+
+// Collect regular files first (so total bytes / overall progress are known
+// before any defragmentation starts). Symlinked directories and symlinked
+// files are never followed or processed, temp files are skipped, and a file
+// already seen by (st_dev, st_ino) is not collected twice.
+void collect_files(const fs::path& path, std::vector<fs::path>& out,
+                   std::set<std::pair<dev_t, ino_t>>& visited) {
+    std::error_code ec;
+    const fs::file_status st = fs::symlink_status(path, ec);
+    if (ec) {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        ++state.skipped;
+        return;
+    }
+    if (fs::is_symlink(st)) {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        ++state.skipped;
+        return;
+    }
+    if (fs::is_directory(st)) {
+        // No follow_directory_symlink: symlinked directories inside are
+        // reported by the iterator but skipped via symlink_status below.
+        fs::recursive_directory_iterator it(path, fs::directory_options::skip_permission_denied, ec), end;
+        if (ec) {
+            DefragCore::log_warning("Directory scan error for " + path.string() + ": " + ec.message());
+            return;
+        }
+        for (; it != end && !cancel_requested.load(); it.increment(ec)) {
+            if (ec) {
+                DefragCore::log_warning("Directory scan error: " + ec.message());
+                ec.clear();
+                continue;
+            }
+            std::error_code entry_ec;
+            const fs::file_status entry_st = it->symlink_status(entry_ec);
+            if (entry_ec) continue;
+            if (fs::is_symlink(entry_st)) {
+                std::lock_guard<std::mutex> lock(state.mutex);
+                ++state.skipped;
+                continue;
+            }
+            if (!fs::is_regular_file(entry_st)) continue;
+            if (is_temp_file(it->path())) {
+                std::lock_guard<std::mutex> lock(state.mutex);
+                ++state.skipped;
+                continue;
+            }
+            if (!mark_visited(it->path(), visited)) {
+                std::lock_guard<std::mutex> lock(state.mutex);
+                ++state.skipped;
+                continue;
+            }
+            out.push_back(it->path());
+        }
+        return;
+    }
+    if (!fs::is_regular_file(st)) {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        ++state.skipped;
+        return;
+    }
+    if (is_temp_file(path)) {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        ++state.skipped;
+        return;
+    }
+    if (!mark_visited(path, visited)) {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        ++state.skipped;
+        return;
+    }
+    out.push_back(path);
+}
+
+std::uint64_t file_size_or_zero(const fs::path& path) {
+    std::error_code ec;
+    const std::uint64_t size = fs::file_size(path, ec);
+    return ec ? 0 : size;
 }
 
 void process_path_gui(const fs::path& path) {
     std::error_code ec;
-    if (!fs::exists(path, ec) || ec) {
-        set_status("Error: path does not exist.", path.string());
-        return;
-    }
-    if (fs::is_directory(path, ec) && !ec) {
-        fs::recursive_directory_iterator it(path, fs::directory_options::skip_permission_denied, ec), end;
-        for (; it != end && !ec; it.increment(ec)) {
-            if (it->is_regular_file(ec) && !ec) process_path_gui(it->path());
+    if (!fs::exists(fs::symlink_status(path, ec)) || ec) {
+        {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            ++state.failed;
+            state.last_failed = true;
         }
-        if (ec) set_status("Directory scan error: " + ec.message(), path.string());
+        set_status_failed("Error: path does not exist.", path.string());
+        DefragCore::log_error("Path does not exist: " + path.string());
         return;
     }
-    if (!fs::is_regular_file(path, ec) || ec) {
-        set_status("Skipping non-regular file.", path.string());
+    std::vector<fs::path> files;
+    std::set<std::pair<dev_t, ino_t>> visited;
+    collect_files(path, files, visited);
+    if (cancel_requested.load()) {
+        set_status("Cancelled.", path.filename().string());
         return;
     }
+    std::uint64_t total = 0;
+    for (const fs::path& file : files) total += file_size_or_zero(file);
     {
         std::lock_guard<std::mutex> lock(state.mutex);
-        state.progress = 0;
-        state.status = "Analyzing...";
-        state.file = path.filename().string();
+        state.total_bytes = total;
+        state.bytes_before_current = 0;
+        state.current_file_size = 0;
     }
-    const std::string fs_name = DefragCore::get_fs_name(DefragCore::get_fs_type(path));
-    set_status("Processing " + fs_name + "...", path.filename().string());
-    const bool ok = DefragCore::defragment_file(path, progress_callback_ui);
-    set_status(ok ? "Completed." : "Failed or unsupported.", path.filename().string());
-    if (ok) {
-        std::lock_guard<std::mutex> lock(state.mutex);
-        state.progress = 100;
+    std::uint64_t bytes_done = 0;
+    for (const fs::path& file : files) {
+        if (cancel_requested.load()) {
+            set_status("Cancelled.", file.filename().string());
+            break;
+        }
+        const std::uint64_t size = file_size_or_zero(file);
+        {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            state.progress = 0;
+            state.overall_progress = total > 0 ? static_cast<int>(bytes_done * 100 / total) : 0;
+            state.status = "Analyzing...";
+            state.file = file.filename().string();
+            state.current_file_size = size;
+            state.bytes_before_current = bytes_done;
+        }
+        const std::string fs_name = DefragCore::get_fs_name(DefragCore::get_fs_type(file));
+        set_status("Processing " + fs_name + "...", file.filename().string());
+        const bool ok = DefragCore::defragment_file(file, progress_callback_ui);
+        bytes_done += size;
+        {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            ++state.processed;
+            if (ok) {
+                ++state.succeeded;
+                state.last_failed = false;
+                state.progress = 100;
+            } else {
+                ++state.failed;
+                state.last_failed = true;
+            }
+            state.bytes_before_current = bytes_done;
+            state.current_file_size = 0;
+            state.overall_progress = total > 0 ? static_cast<int>(std::clamp(bytes_done * 100 / total,
+                                                                              static_cast<std::uint64_t>(0),
+                                                                              static_cast<std::uint64_t>(100))) : 0;
+        }
+        if (ok) {
+            set_status("Completed.", file.filename().string());
+        } else {
+            set_status_failed("Failed or unsupported.", file.filename().string());
+            DefragCore::log_error("Failed to defragment: " + file.string());
+        }
     }
-}
+    if (cancel_requested.load()) {
+        set_status("Cancelled.", path.filename().string());
+    } else if (files.empty()) {
+        set_status("Nothing to do.", path.filename().string());
+    }
 }
 
-int main(int argc, char* argv[]) {
-    if (argc != 2) {
-        std::cerr << "Usage: " << argv[0] << " <path>\n";
+// --check mode: analysis only, no writes, no ncurses. Returns 0 when every
+// collected file was analysed, 1 when any failed (or the run was cancelled
+// after a failure-free start is still reported as cancelled -> 1).
+int run_check(const fs::path& path) {
+    std::error_code ec;
+    if (!fs::exists(fs::symlink_status(path, ec)) || ec) {
+        std::cerr << path.string() << ": cannot access path\n";
         return 1;
     }
+    std::vector<fs::path> files;
+    std::set<std::pair<dev_t, ino_t>> visited;
+    collect_files(path, files, visited);
+    int failures = 0;
+    for (const fs::path& file : files) {
+        if (cancel_requested.load()) {
+            std::cerr << "Cancelled.\n";
+            return 1;
+        }
+        std::uint64_t extent_count = 0;
+        std::uint64_t total_blocks = 0;
+        (void)total_blocks;
+        if (!DefragCore::analyze_file(file, extent_count, total_blocks)) {
+            std::cerr << file.string() << ": analysis failed\n";
+            ++failures;
+            continue;
+        }
+        std::cout << file.string() << ": " << extent_count << " extents — "
+                  << (extent_count > 1 ? "fragmented" : "contiguous") << '\n';
+    }
+    if (files.empty() && !cancel_requested.load()) {
+        std::cout << "No regular files to analyse.\n";
+    }
+    return failures > 0 || cancel_requested.load() ? 1 : 0;
+}
+
+void print_usage(std::ostream& out, const char* prog) {
+    out << "Usage: " << prog << " [options] <path>\n"
+        << "Options:\n"
+        << "  --check       Analyse fragmentation only; do not defragment\n"
+        << "  --recursive   Recurse into directories (default)\n"
+        << "  --verbose     Enable verbose logging\n"
+        << "  --help        Show this help and exit\n"
+        << "  --version     Show the version and exit\n";
+}
+
+void handle_signal(int /*signum*/) {
+    cancel_requested.store(true);
+    // Restore the terminal if ncurses is up; cleanup_ncurses() is also
+    // called on every exit path in main and is idempotent via the flag.
+    if (g_ncurses_active) {
+        endwin();
+        g_ncurses_active = false;
+    }
+}
+} // namespace
+
+int main(int argc, char* argv[]) {
+    std::signal(SIGINT, handle_signal);
+    std::signal(SIGTERM, handle_signal);
+
+    bool check_mode = false;
+    bool verbose = false;
+    std::string target;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--check") {
+            check_mode = true;
+        } else if (arg == "--recursive") {
+            // Default behaviour for directories; accepted explicitly.
+        } else if (arg == "--verbose") {
+            verbose = true;
+        } else if (arg == "--help") {
+            print_usage(std::cout, argv[0]);
+            return 0;
+        } else if (arg == "--version") {
+            std::cout << kVersion << '\n';
+            return 0;
+        } else if (arg.size() > 2 && arg[0] == '-' && arg[1] == '-') {
+            print_usage(std::cerr, argv[0]);
+            return 2;
+        } else if (arg.size() > 1 && arg[0] == '-') {
+            print_usage(std::cerr, argv[0]);
+            return 2;
+        } else if (!target.empty()) {
+            print_usage(std::cerr, argv[0]);
+            return 2;
+        } else {
+            target = arg;
+        }
+    }
+    if (target.empty()) {
+        print_usage(std::cerr, argv[0]);
+        return 2;
+    }
+    if (verbose) DefragCore::set_verbose(true);
+    g_target = target;
+
+    if (check_mode) {
+        return run_check(fs::path(target));
+    }
+
     try {
         init_ncurses();
         create_windows();
-        draw_header(argv[1]);
-        update_ui();
+        draw_header(target);
+        update_ui(true);
         std::thread worker([&] {
             try {
-                process_path_gui(fs::path(argv[1]));
+                process_path_gui(fs::path(target));
             } catch (const std::exception& e) {
-                set_status(std::string("Error: ") + e.what(), argv[1]);
+                {
+                    std::lock_guard<std::mutex> lock(state.mutex);
+                    ++state.failed;
+                    state.last_failed = true;
+                }
+                set_status_failed(std::string("Error: ") + e.what(), target);
+                DefragCore::log_error(e.what());
             }
             std::lock_guard<std::mutex> lock(state.mutex);
             state.done = true;
@@ -209,7 +568,17 @@ int main(int argc, char* argv[]) {
         bool quit = false;
         while (!quit) {
             int ch = getch();
-            if (ch == 'q' || ch == 'Q') quit = true;
+            if (ch == 'q' || ch == 'Q') {
+                // Cancel: the worker stops after the current file finishes
+                // and sets state.done; the loop below then exits.
+                cancel_requested.store(true);
+                set_status("Cancelling after current file...", g_target);
+            } else if (ch == KEY_RESIZE) {
+                if (recreate_windows()) {
+                    draw_header(g_target);
+                    update_ui(true);
+                }
+            }
             update_ui();
             {
                 std::lock_guard<std::mutex> lock(state.mutex);
@@ -218,9 +587,15 @@ int main(int argc, char* argv[]) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
         worker.join();
-        update_ui();
+        update_ui(true);
         cleanup_ncurses();
-        return 0;
+        bool any_failed = false;
+        bool cancelled = cancel_requested.load();
+        {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            any_failed = state.failed > 0;
+        }
+        return (any_failed || cancelled) ? 1 : 0;
     } catch (const std::exception& e) {
         cleanup_ncurses();
         std::cerr << e.what() << '\n';
