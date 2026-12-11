@@ -30,8 +30,13 @@
 namespace {
 struct TemporaryDirectory {
     TemporaryDirectory() {
-        char pattern[] = "/tmp/defrag-test-XXXXXX";
-        char* result = mkdtemp(pattern);
+        // Create the test temp directory under the current working
+        // directory, not /tmp: /tmp is publicly writable, and mkdtemp
+        // there is flagged by cpp:S5443 even though mkdtemp creates
+        // the directory itself 0700. The working directory (the repo
+        // checkout when tests run) is not publicly writable.
+        std::string pattern = (fs::current_path() / "defrag-test-XXXXXX").string();
+        char* result = mkdtemp(pattern.data());
         if (!result) throw std::runtime_error("mkdtemp failed");
         path_ = result;
     }
@@ -111,7 +116,7 @@ int main() {
     // Sparse-file preservation: a 1 MiB hole followed by a small block.
     const fs::path sparse = dir / "sparse.bin";
     {
-        const int fd = open(sparse.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        const int fd = open(sparse.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
         CHECK(fd >= 0);
         CHECK(lseek(fd, 1024 * 1024, SEEK_SET) == 1024 * 1024);
         const char tail[] = "SPARSE-END";
