@@ -2,6 +2,58 @@
 
 All notable changes to Universal Defrag are recorded here.
 
+## Unreleased
+
+### Added
+
+- Fallback chain: when a filesystem's native defragmentation handler fails,
+  `defragment_file()` falls through to the generic copy-and-rename fallback
+  instead of failing outright.
+- CLI flags: `--check` / `-c` (fragmentation analysis only, via
+  `DefragCore::analyze_file()`), `--help` / `-h`, `--verbose` / `-v`,
+  `--version`, and `--recursive` / `-r` (default for directories).
+- `Logger` module with verbose, info, and error levels, and clear error
+  messages including `errno` values.
+- Exit codes: `0` success, `1` failure or cancellation, `2` usage error.
+- GUI: cancellation honoured between files, overall progress across the whole
+  scan, scan safety, and resize handling.
+- GitHub Actions CI workflow (`.github/workflows/ci.yml`): runs `make`,
+  `make test`, and `make check` on `ubuntu-latest` with `libncurses-dev`
+  installed.
+- `make check` / `make sanitizers` target: builds both test suites with
+  AddressSanitizer and UndefinedBehaviorSanitizer (leak detection enabled)
+  and runs them.
+- Clear build error when ncurses development headers are missing
+  ("ncurses development headers not found — install libncurses-dev").
+
+### Fixed
+
+- Copy-xattrs race: extended attributes are now copied with a race-safe
+  list-then-read sequence, and an attribute that cannot be copied fails the
+  operation without replacing the source.
+- Long-filename handling: the generic fallback fails cleanly (original
+  untouched) when the temporary name pattern would exceed `NAME_MAX`.
+- Directory-fsync warning: if syncing the containing directory after the
+  atomic rename fails, a warning is emitted instead of the failure being
+  silent.
+
+### Changed
+
+- Generic-copy optimisations: `fallocate` preallocation where supported,
+  `copy_file_range` where available, a 1 MiB copy buffer, and sparse-file
+  preservation (holes stay holes via `SEEK_DATA` / `SEEK_HOLE`).
+- `statfs` results are cached per directory during scans.
+- Tests: `tests/core_tests.cpp` replaces every `assert()` with explicit
+  checks that print a `FAIL` message and return 1 (asserts disappear under
+  `-DNDEBUG`), and adds coverage for sparse-file preservation, the generic
+  fallback entry point, long filenames near `NAME_MAX` (including clean
+  failure past it), and `--check` analysis via `analyze_file()`.
+- Documentation: `DESIGN.md` now reflects the implemented design (XFS via
+  `xfs_fsr`, not `XFS_IOC_SWAPEXT`; no safe JFS ioctl, so generic fallback
+  by design; `Logger` and CLI flags exist; fallback chain exists), and
+  `README.md` documents the flags, exit codes, and generic fallback
+  behaviour.
+
 ## v0.1.0-rc.1 — 2026-11-12
 
 ### Added
