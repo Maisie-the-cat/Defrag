@@ -2,6 +2,8 @@
 
 A Linux C++17 utility with an ncurses interface for processing files. It uses native filesystem interfaces where implemented and refuses some unsafe or unsupported replacements rather than risking user data.
 
+See [Research.md](Research.md) for the plan to investigate additional filesystem support.
+
 ## Implemented methods and limits
 
 - **Ext4**: attempts online extent movement with the kernel `EXT4_IOC_MOVE_EXT` interface. It can fail when the filesystem lacks suitable donor space or permissions.
