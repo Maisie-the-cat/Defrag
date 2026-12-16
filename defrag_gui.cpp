@@ -4,6 +4,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <iostream>
 #include <mutex>
@@ -16,16 +17,7 @@
 
 #include <sys/stat.h>
 
-namespace DefragCore {
-    long get_fs_type(const std::filesystem::path& path);
-    std::string get_fs_name(long type);
-    bool defragment_file(const std::filesystem::path& path, void (*progress_callback)(int, int, const std::string&));
-    bool analyze_file(const std::filesystem::path& path, std::uint64_t& extent_count, std::uint64_t& total_blocks);
-    void set_verbose(bool v);
-    void log_error(const std::string& msg);
-    void log_warning(const std::string& msg);
-    void log_info(const std::string& msg);
-}
+#include "defrag_core.h"
 
 namespace fs = std::filesystem;
 namespace {
@@ -40,6 +32,7 @@ enum ColorPair { DEFAULT_PAIR = 1, HIGHLIGHT_PAIR, FRAGMENTED_PAIR, BORDER_PAIR,
 std::atomic<bool> cancel_requested{false};
 bool g_ncurses_active = false;
 std::string g_target;
+DefragCore::Options g_options;
 
 struct UiState {
     std::mutex mutex;
@@ -409,9 +402,11 @@ void process_path_gui(const fs::path& path) {
             state.current_file_size = size;
             state.bytes_before_current = bytes_done;
         }
-        const std::string fs_name = DefragCore::get_fs_name(DefragCore::get_fs_type(file));
-        set_status("Processing " + fs_name + "...", file.filename().string());
-        const bool ok = DefragCore::defragment_file(file, progress_callback_ui);
+        const DefragCore::FsInfo info = DefragCore::detect_filesystem(file);
+        set_status("Processing " + info.name + "...", file.filename().string());
+        const DefragCore::Result result =
+            DefragCore::defragment_file(file, progress_callback_ui, g_options);
+        const bool ok = result.succeeded();
         bytes_done += size;
         {
             std::lock_guard<std::mutex> lock(state.mutex);
@@ -431,7 +426,7 @@ void process_path_gui(const fs::path& path) {
                                                                               static_cast<std::uint64_t>(100))) : 0;
         }
         if (ok) {
-            set_status("Completed.", file.filename().string());
+            set_status(result.message, file.filename().string());
         } else {
             set_status_failed("Failed or unsupported.", file.filename().string());
             DefragCore::log_error("Failed to defragment: " + file.string());
@@ -444,10 +439,41 @@ void process_path_gui(const fs::path& path) {
     }
 }
 
-// --check mode: analysis only, no writes, no ncurses. Returns 0 when every
-// collected file was analysed, 1 when any failed (or the run was cancelled
-// after a failure-free start is still reported as cancelled -> 1).
-int run_check(const fs::path& path) {
+std::string json_escape(const std::string& in) {
+    std::string out;
+    for (char c : in) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (static_cast<unsigned char>(c) < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else out += c;
+        }
+    }
+    return out;
+}
+
+const char* status_name(DefragCore::Status status) {
+    switch (status) {
+        case DefragCore::Status::Improved: return "improved";
+        case DefragCore::Status::Unchanged: return "unchanged";
+        case DefragCore::Status::Refused: return "refused";
+        case DefragCore::Status::Failed: return "failed";
+        case DefragCore::Status::DryRun: return "dry-run";
+    }
+    return "failed";
+}
+
+// Non-interactive modes (P3): --check (analysis), --dry-run (plan only),
+// --batch (defragment without ncurses; used by loop-image tests and
+// scripts). --report-json emits one JSON object per file for scripting.
+int run_batch(const fs::path& path, bool check_mode, bool report_json) {
     std::error_code ec;
     if (!fs::exists(fs::symlink_status(path, ec)) || ec) {
         std::cerr << path.string() << ": cannot access path\n";
@@ -462,20 +488,50 @@ int run_check(const fs::path& path) {
             std::cerr << "Cancelled.\n";
             return 1;
         }
-        std::uint64_t extent_count = 0;
-        std::uint64_t total_blocks = 0;
-        (void)total_blocks;
-        if (!DefragCore::analyze_file(file, extent_count, total_blocks)) {
-            std::cerr << file.string() << ": analysis failed\n";
-            ++failures;
+        if (check_mode) {
+            DefragCore::Analysis a;
+            if (!DefragCore::analyze_detailed(file, a)) {
+                std::cerr << file.string() << ": analysis failed\n";
+                ++failures;
+                continue;
+            }
+            const DefragCore::FsInfo info = DefragCore::detect_filesystem(file);
+            if (report_json) {
+                std::cout << "{\"path\":\"" << json_escape(file.string())
+                          << "\",\"filesystem\":\"" << json_escape(info.name)
+                          << "\",\"extents\":" << a.extent_count
+                          << ",\"raw_extents\":" << a.raw_extent_count
+                          << ",\"ideal_extents\":" << a.ideal_extent_count
+                          << ",\"blocks\":" << a.total_blocks
+                          << ",\"fragmented\":" << (a.fragmented ? "true" : "false")
+                          << ",\"metric\":\"" << (a.data_runs_metric ? "data-runs" : "extents")
+                          << "\",\"shared\":" << (a.shared ? "true" : "false") << "}\n";
+            } else {
+                std::cout << file.string() << " [" << info.name << "]: "
+                          << a.extent_count << (a.data_runs_metric ? " data runs" : " extents")
+                          << " (ideal " << a.ideal_extent_count << ", " << a.total_blocks
+                          << " blocks) — " << (a.fragmented ? "fragmented" : "contiguous")
+                          << (a.shared ? ", reflink-shared" : "") << '\n';
+            }
             continue;
         }
-        std::cout << file.string() << ": " << extent_count << " extents — "
-                  << (extent_count > 1 ? "fragmented" : "contiguous") << '\n';
+        const DefragCore::Result r = DefragCore::defragment_file(file, nullptr, g_options);
+        if (report_json) {
+            std::cout << "{\"path\":\"" << json_escape(file.string())
+                      << "\",\"filesystem\":\"" << json_escape(r.fs.name)
+                      << "\",\"handler\":\"" << json_escape(r.handler)
+                      << "\",\"status\":\"" << status_name(r.status)
+                      << "\",\"extents_before\":" << r.before.extent_count
+                      << ",\"extents_after\":" << r.after.extent_count
+                      << ",\"message\":\"" << json_escape(r.message) << "\"}\n";
+        } else {
+            std::cout << file.string() << " [" << r.fs.name << "/" << r.handler << "]: "
+                      << status_name(r.status) << " — " << r.message << '\n';
+        }
+        if (!r.succeeded()) ++failures;
     }
-    if (files.empty() && !cancel_requested.load()) {
-        std::cout << "No regular files to analyse.\n";
-    }
+    if (files.empty() && !cancel_requested.load())
+        std::cout << "No regular files to process.\n";
     return failures > 0 || cancel_requested.load() ? 1 : 0;
 }
 
@@ -483,6 +539,14 @@ void print_usage(std::ostream& out, const char* prog) {
     out << "Usage: " << prog << " [options] <path>\n"
         << "Options:\n"
         << "  --check       Analyse fragmentation only; do not defragment\n"
+        << "  --dry-run     Report the plan per file; write nothing\n"
+        << "  --batch       Defragment without the ncurses UI (scripts/tests)\n"
+        << "  --report-json Machine-readable JSON-lines output (batch/check/dry-run)\n"
+        << "  --allow-generic-fallback\n"
+        << "                Allow the best-effort copy-and-rename fallback after a\n"
+        << "                native handler fails, and on unrecognised filesystems\n"
+        << "                (changes the inode; no contiguity guarantee)\n"
+        << "  --force       Run even when a file is already at its ideal extent count\n"
         << "  --recursive   Recurse into directories (default)\n"
         << "  --verbose     Enable verbose logging\n"
         << "  --help        Show this help and exit\n"
@@ -505,17 +569,29 @@ int main(int argc, char* argv[]) {
     std::signal(SIGTERM, handle_signal);
 
     bool check_mode = false;
+    bool batch_mode = false;
+    bool report_json = false;
     bool verbose = false;
     std::string target;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
-        if (arg == "--check") {
+        if (arg == "--check" || arg == "-c") {
             check_mode = true;
-        } else if (arg == "--recursive") {
+        } else if (arg == "--dry-run") {
+            g_options.dry_run = true;
+        } else if (arg == "--batch") {
+            batch_mode = true;
+        } else if (arg == "--report-json") {
+            report_json = true;
+        } else if (arg == "--allow-generic-fallback") {
+            g_options.allow_generic_fallback = true;
+        } else if (arg == "--force") {
+            g_options.force = true;
+        } else if (arg == "--recursive" || arg == "-r") {
             // Default behaviour for directories; accepted explicitly.
-        } else if (arg == "--verbose") {
+        } else if (arg == "--verbose" || arg == "-v") {
             verbose = true;
-        } else if (arg == "--help") {
+        } else if (arg == "--help" || arg == "-h") {
             print_usage(std::cout, argv[0]);
             return 0;
         } else if (arg == "--version") {
@@ -541,8 +617,8 @@ int main(int argc, char* argv[]) {
     if (verbose) DefragCore::set_verbose(true);
     g_target = target;
 
-    if (check_mode) {
-        return run_check(fs::path(target));
+    if (check_mode || batch_mode || g_options.dry_run) {
+        return run_batch(fs::path(target), check_mode, report_json);
     }
 
     try {

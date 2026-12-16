@@ -28,19 +28,19 @@ check-ncurses:
 $(TARGET): check-ncurses $(OBJS)
 	$(CXX) $(CXXFLAGS) -o $@ $(OBJS) $(LDFLAGS) $(LDLIBS)
 
-%.o: %.cpp
+%.o: %.cpp defrag_core.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(TEST_TARGET): tests/core_tests.cpp defrag_core.cpp
+$(TEST_TARGET): tests/core_tests.cpp defrag_core.cpp defrag_core.h
 	$(CXX) $(CXXFLAGS) -o $@ tests/core_tests.cpp $(LDFLAGS)
 
-$(XATTR_TEST_TARGET): tests/xattr_tests.cpp defrag_core.cpp
+$(XATTR_TEST_TARGET): tests/xattr_tests.cpp defrag_core.cpp defrag_core.h
 	$(CXX) $(CXXFLAGS) -o $@ tests/xattr_tests.cpp $(LDFLAGS)
 
-$(ASAN_TEST_TARGET): tests/core_tests.cpp defrag_core.cpp
+$(ASAN_TEST_TARGET): tests/core_tests.cpp defrag_core.cpp defrag_core.h
 	$(CXX) $(CXXFLAGS) $(SANITIZER_FLAGS) -o $@ tests/core_tests.cpp $(LDFLAGS)
 
-$(ASAN_XATTR_TEST_TARGET): tests/xattr_tests.cpp defrag_core.cpp
+$(ASAN_XATTR_TEST_TARGET): tests/xattr_tests.cpp defrag_core.cpp defrag_core.h
 	$(CXX) $(CXXFLAGS) $(SANITIZER_FLAGS) -o $@ tests/xattr_tests.cpp $(LDFLAGS)
 
 test: $(TEST_TARGET) $(XATTR_TEST_TARGET)

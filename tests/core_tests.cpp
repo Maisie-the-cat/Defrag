@@ -173,8 +173,15 @@ int main() {
     const fs::path xfs_input = dir / "xfs file; literal.bin";
     write_file(xfs_input, payload);
     DefragCore::XfsDefragmenter xfs_defragmenter;
-    CHECK(xfs_defragmenter.defragment(xfs_input, nullptr));
-    CHECK(read_file(marker) == fs::canonical(xfs_input).string());
+    if (geteuid() == 0) {
+        // Privilege model: as root, PATH is ignored, so the fake script in
+        // a user-writable directory must NOT be executed.
+        CHECK(!xfs_defragmenter.defragment(xfs_input, nullptr));
+        CHECK(!fs::exists(marker));
+    } else {
+        CHECK(xfs_defragmenter.defragment(xfs_input, nullptr));
+        CHECK(read_file(marker) == fs::canonical(xfs_input).string());
+    }
 
     {
         std::ofstream script(fake_fsr);
@@ -194,6 +201,91 @@ int main() {
     std::uint64_t total_blocks = 0;
     CHECK(DefragCore::analyze_file(small, extent_count, total_blocks));
     CHECK_MSG(extent_count >= 1, "analyze_file reported zero extents for a non-empty file");
+
+
+    // --- P0/P1 pure-function tests (no mounts needed) ---
+    // ext4 move planning is in blocks, never bytes.
+    CHECK(DefragCore::blocks_for_bytes(0, 4096) == 0);
+    CHECK(DefragCore::blocks_for_bytes(1, 4096) == 1);
+    CHECK(DefragCore::blocks_for_bytes(4096, 4096) == 1);
+    CHECK(DefragCore::blocks_for_bytes(4097, 4096) == 2);
+    {
+        const auto chunks = DefragCore::plan_ext4_moves(70000, 32768);
+        CHECK(chunks.size() == 3);
+        CHECK(chunks[0].orig_start == 0 && chunks[0].len == 32768);
+        CHECK(chunks[1].orig_start == 32768 && chunks[1].donor_start == 32768);
+        CHECK(chunks[2].orig_start == 65536 && chunks[2].len == 4464);
+        CHECK(DefragCore::plan_ext4_moves(0, 32768).empty());
+    }
+    // FIEMAP reduction: physically adjacent extents merge; a >128 MiB file
+    // in two adjacent extents is ideally laid out, not fragmented.
+    {
+        const std::uint64_t mib = 1024ULL * 1024;
+        std::vector<DefragCore::ExtentInfo> extents = {
+            {0, 1000 * 4096ULL, 128 * mib, 0},
+            {128 * mib, 1000 * 4096ULL + 128 * mib, 128 * mib, 0},
+        };
+        const auto a = DefragCore::reduce_extents(extents, 256 * mib, 4096);
+        CHECK(a.raw_extent_count == 2);
+        CHECK(a.extent_count == 1);
+        CHECK(a.ideal_extent_count == 2);
+        CHECK(!a.fragmented);
+        // Same logical layout, physically scattered: fragmented.
+        extents[1].physical = 900000 * 4096ULL;
+        const auto b = DefragCore::reduce_extents(extents, 256 * mib, 4096);
+        CHECK(b.extent_count == 2);
+        CHECK(!b.fragmented);  // 2 extents is ideal for 256 MiB
+        extents.push_back({256 * mib, 500000 * 4096ULL, 4096, 0});
+        const auto c = DefragCore::reduce_extents(extents, 256 * mib, 4096);
+        CHECK(c.extent_count == 3);
+        CHECK(c.fragmented);
+        CHECK(c.fragmentation_score > 1.0);
+    }
+    // Flags surface in analysis.
+    {
+        std::vector<DefragCore::ExtentInfo> extents = {
+            {0, 4096, 4096, FIEMAP_EXTENT_SHARED | FIEMAP_EXTENT_UNWRITTEN},
+        };
+        const auto a = DefragCore::reduce_extents(extents, 4096, 4096);
+        CHECK(a.shared);
+        CHECK(a.unwritten);
+        CHECK(a.total_blocks == 1);
+    }
+    // Detection policy table.
+    CHECK(DefragCore::policy_for_magic(EXT4_SUPER_MAGIC) == DefragCore::Policy::Native);
+    CHECK(DefragCore::policy_for_magic(BTRFS_SUPER_MAGIC) == DefragCore::Policy::Native);
+    CHECK(DefragCore::policy_for_magic(XFS_SUPER_MAGIC) == DefragCore::Policy::Native);
+    CHECK(DefragCore::policy_for_magic(F2FS_SUPER_MAGIC) == DefragCore::Policy::Native);
+    CHECK(DefragCore::policy_for_magic(TMPFS_MAGIC) == DefragCore::Policy::Refuse);
+    CHECK(DefragCore::policy_for_magic(OVERLAYFS_SUPER_MAGIC) == DefragCore::Policy::Refuse);
+    CHECK(DefragCore::policy_for_magic(NFS_SUPER_MAGIC) == DefragCore::Policy::Refuse);
+    CHECK(DefragCore::policy_for_magic(EXFAT_SUPER_MAGIC) == DefragCore::Policy::GenericWarn);
+    CHECK(DefragCore::policy_for_magic(0x12345678) == DefragCore::Policy::Refuse);
+    CHECK(DefragCore::fs_name_for_magic(F2FS_SUPER_MAGIC) == "F2FS");
+    // Dry-run writes nothing and reports a plan; structured result fields set.
+    {
+        const fs::path dry = dir / "dry.bin";
+        write_file(dry, payload);
+        DefragCore::Options opts;
+        opts.dry_run = true;
+        const auto r = DefragCore::defragment_file(dry, nullptr, opts);
+        CHECK(r.status == DefragCore::Status::DryRun);
+        CHECK(read_file(dry) == payload);
+        CHECK(!r.handler.empty());
+    }
+    // XFS handler resolves an absolute path: the fake xfs_fsr above was
+    // found via PATH as a non-root user; as root PATH must be ignored.
+    // (Behavioural check only where meaningful.)
+    if (geteuid() == 0) {
+        DefragCore::XfsDefragmenter xfs_root;
+        DefragCore::Options opts;
+        opts.xfs_timeout_seconds = 5;
+        const auto r = xfs_root.defragment(xfs_input, nullptr, opts);
+        // Either a real /usr/sbin/xfs_fsr ran (and likely failed on this
+        // non-XFS file) or none was found; the fake PATH script must not
+        // have been used, so the marker must be unchanged/absent content.
+        CHECK(r.handler == "xfs");
+    }
 
     std::cout << "Core regression tests passed\n";
     return 0;

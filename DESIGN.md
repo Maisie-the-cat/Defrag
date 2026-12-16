@@ -180,3 +180,24 @@ bare compiler error. GitHub Actions CI (`.github/workflows/ci.yml`) runs
 -   The generic copy path uses `copy_file_range` where available and a
     1 MiB buffer, and preallocates with `fallocate` where supported, to
     avoid the byte-at-a-time behaviour of an unoptimised copy loop.
+
+## 8. Update — filesystem handlers P0–P3 (2026-12-16)
+
+Sections 1–7 describe the design as of the previous release; the
+following supersedes them where they conflict. The public API is now
+`defrag_core.h`: structured `Result` (improved/unchanged/refused/failed/
+dry-run, handler, errno, before/after `Analysis`), `Options`
+(`allow_generic_fallback`, `dry_run`, `force`, xfs timeout), detection
+with an explicit native/warn/refuse policy table keyed by `st_dev`, and
+FIEMAP analysis v2. Native handlers: ext4 (block-unit, donor-verified,
+chunked `MOVE_EXT`), btrfs (reflink warning), XFS (`xfs_fsr` resolved to
+an absolute path, PATH ignored as root, diagnostics captured, timeout),
+F2FS (`F2FS_IOC_DEFRAGMENT`). The generic copy-and-rename is best-effort,
+inode-changing, no longer uses `copy_file_range`, and runs after native
+failure only with `--allow-generic-fallback`. Memory/stacked/network/
+read-only filesystems and immutable/append-only/verity/encrypted files
+are refused by default. CLI adds `--dry-run`, `--batch`, `--report-json`
+and `--force`. Direct block-device defragmentation is explicitly out of
+scope. Native-handler verification on real filesystems requires
+`tests/loop-image-tests.sh` as root with loop devices; it was not
+available in the build VM for this change.
