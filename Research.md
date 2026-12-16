@@ -34,3 +34,26 @@ effort, safety, and testability.
   filesystem handler.
 - This document records research scope, not implementation commitments. No
   repository behavior changes are implied.
+
+## Implementation status (2026-12-16)
+
+The P0–P3 options from the follow-up research were implemented in the
+`muse/filesystem-handlers-p0-p3` change: ext4 block-unit fix with donor
+FIEMAP verification and chunked, `moved_len`-checked moves; before/after
+extent verification for every handler; native-to-generic fallback made
+opt-in (`--allow-generic-fallback`); FIEMAP analysis v2 (physical
+adjacency, ideal count, flags); complete detection table with
+native/warn/refuse policy, `st_dev`-keyed cache and read-only refusal;
+F2FS handler via `F2FS_IOC_DEFRAGMENT`; structured results, privilege
+model (absolute `xfs_fsr` resolution, captured diagnostics, timeout),
+`--dry-run`/`--batch`/`--report-json`, SSD/flash guidance, and
+`tests/loop-image-tests.sh`.
+
+Verification limits, stated plainly: the build VM has no loop devices, so
+native handlers (ext4/btrfs/XFS/F2FS) have not been exercised on their
+real filesystems in this change; the loop-image script skips cleanly there
+and must be run as root on a machine with loop devices and the relevant
+`mkfs` tools. Unit tests cover the pure logic (move planning, FIEMAP
+reduction, policy table) and the generic path; CI builds, tests and runs
+sanitizers. Direct block-device defragmentation remains explicitly out of
+scope for the safety reasons recorded in the research.

@@ -4,6 +4,34 @@ All notable changes to Universal Defrag are recorded here.
 
 ## Unreleased
 
+### Filesystem handlers and analysis (P0–P3)
+
+- Fixed ext4 `EXT4_IOC_MOVE_EXT` units (blocks, not bytes), with donor
+  FIEMAP verification, immediate donor unlink, chunked moves and
+  `moved_len` checking.
+- Before/after extent verification for every handler; results are
+  structured (improved / unchanged / refused / failed / dry-run).
+- Native failure no longer silently falls back to the inode-changing
+  generic copy: `--allow-generic-fallback` is required. The generic copy
+  no longer uses `copy_file_range`, which could reflink-share the original
+  fragmented extents.
+- FIEMAP analysis v2: physically adjacent extents merged, ideal extent
+  count, flags surfaced, `statfs.f_bsize` units, SEEK_DATA fallback
+  labelled "data runs". Files at the ideal count are skipped unless
+  `--force`.
+- Complete detection table with native/warn/refuse policy (incl. F2FS,
+  exFAT, overlayfs, tmpfs, NFS/FUSE, EROFS/squashfs), `st_dev`-keyed
+  cache, read-only-mount and immutable/append-only/verity/encrypted
+  refusal.
+- F2FS handler via `F2FS_IOC_DEFRAGMENT`, with flash write-amplification
+  warning. Btrfs reflink-breakage warning. XFS: absolute `xfs_fsr`
+  resolution (PATH ignored as root), captured diagnostics, timeout.
+- CLI: `--dry-run`, `--batch`, `--report-json`, `--force`,
+  `--allow-generic-fallback`; SSD/flash guidance pointing at `fstrim`.
+- Tests: pure-function unit tests (move planning, FIEMAP reduction,
+  policy table) plus `tests/loop-image-tests.sh` for native handlers
+  (root + loop devices required; skips cleanly without them).
+
 ### Added
 
 - Fallback chain: when a filesystem's native defragmentation handler fails,

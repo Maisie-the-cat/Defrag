@@ -10,7 +10,12 @@
 #include <limits.h>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <spawn.h>
+#include <poll.h>
+#include <csignal>
+#include <chrono>
+#include <cmath>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -21,16 +26,23 @@
 #include <linux/ext4.h>
 #include <linux/fiemap.h>
 #include <linux/fs.h>
+#if __has_include(<linux/f2fs.h>)
+#include <linux/f2fs.h>
+#define DEFRAG_HAVE_F2FS_H 1
+#endif
 #include <linux/magic.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/statvfs.h>
+#include <sys/sysmacros.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 #include <sys/wait.h>
 
 namespace fs = std::filesystem;
 extern char** environ;
+#include "defrag_core.h"
 
 #ifndef JFS_SUPER_MAGIC
 #define JFS_SUPER_MAGIC 0x3153464a
@@ -41,8 +53,6 @@ extern char** environ;
 #endif
 
 namespace DefragCore {
-using ProgressCallback = void (*)(int, int, const std::string&);
-
 namespace {
 bool g_verbose = false;
 } // namespace
@@ -54,6 +64,13 @@ void log_warning(const std::string& message) { std::cerr << "defrag: warning: " 
 void log_info(const std::string& message) {
     if (g_verbose) std::cerr << "defrag: " << message << '\n';
 }
+
+namespace {
+Result make_result(Status status, const char* handler, std::string message, int err = 0) {
+    Result r; r.status = status; r.handler = handler; r.message = std::move(message);
+    r.error_number = err; return r;
+}
+} // namespace
 
 class FileDescriptor {
 public:
@@ -67,57 +84,209 @@ private:
     int fd_;
 };
 
-class FilesystemDetector {
-public:
-    // Results are cached per parent directory so a scan over many files in
-    // one directory does not repeat statfs for every file. Only successful
-    // lookups are cached; failures are retried on the next call.
-    static long get_fs_type(const fs::path& path) {
-        fs::path parent = path.parent_path();
-        if (parent.empty()) parent = fs::path(".");
-        const std::string key = parent.string();
-        {
-            std::lock_guard<std::mutex> lock(cache_mutex());
-            const auto found = cache().find(key);
-            if (found != cache().end()) return found->second;
-        }
-        struct statfs sfs{};
-        if (statfs(path.c_str(), &sfs) != 0) return 0;
-        const long type = static_cast<long>(sfs.f_type);
-        {
-            std::lock_guard<std::mutex> lock(cache_mutex());
-            cache()[key] = type;
-        }
-        return type;
-    }
 
-    static std::string get_fs_name(long type) {
-        switch (type) {
-            case EXT4_SUPER_MAGIC: return "Ext2/3/4";
-            case BTRFS_SUPER_MAGIC: return "Btrfs";
-            case XFS_SUPER_MAGIC: return "XFS";
-            case JFS_SUPER_MAGIC: return "JFS";
-            case MSDOS_SUPER_MAGIC: return "FAT16/32";
-            case 0x5346544e: return "NTFS";
-            default: return "Unknown";
+// --- Filesystem detection and policy (P1) ---------------------------------
+// Magics not in every kernel header version; values from linux/magic.h.
+#ifndef F2FS_SUPER_MAGIC
+#define F2FS_SUPER_MAGIC 0xF2F52010
+#endif
+#ifndef EXFAT_SUPER_MAGIC
+#define EXFAT_SUPER_MAGIC 0x2011BAB0
+#endif
+#ifndef OVERLAYFS_SUPER_MAGIC
+#define OVERLAYFS_SUPER_MAGIC 0x794c7630
+#endif
+#ifndef TMPFS_MAGIC
+#define TMPFS_MAGIC 0x01021994
+#endif
+#ifndef RAMFS_MAGIC
+#define RAMFS_MAGIC 0x858458f6
+#endif
+#ifndef NFS_SUPER_MAGIC
+#define NFS_SUPER_MAGIC 0x6969
+#endif
+#ifndef FUSE_SUPER_MAGIC
+#define FUSE_SUPER_MAGIC 0x65735546
+#endif
+#ifndef EROFS_SUPER_MAGIC_V1
+#define EROFS_SUPER_MAGIC_V1 0xE0F5E1E2
+#endif
+#ifndef SQUASHFS_MAGIC
+#define SQUASHFS_MAGIC 0x73717368
+#endif
+#ifndef REISERFS_SUPER_MAGIC
+#define REISERFS_SUPER_MAGIC 0x52654973
+#endif
+#ifndef NILFS_SUPER_MAGIC
+#define NILFS_SUPER_MAGIC 0x3434
+#endif
+#ifndef OCFS2_SUPER_MAGIC
+#define OCFS2_SUPER_MAGIC 0x7461636f
+#endif
+#ifndef CEPH_SUPER_MAGIC
+#define CEPH_SUPER_MAGIC 0x00c36400
+#endif
+#ifndef CIFS_SUPER_MAGIC
+#define CIFS_SUPER_MAGIC 0xFF534D42
+#endif
+#ifndef CRAMFS_MAGIC
+#define CRAMFS_MAGIC 0x28cd3d45
+#endif
+constexpr long kNtfsMagic = 0x5346544e;  // "NTFS"; ntfs-3g reports FUSE instead
+
+std::string fs_name_for_magic(long type) {
+    switch (type) {
+        case EXT4_SUPER_MAGIC: return "Ext2/3/4";
+        case BTRFS_SUPER_MAGIC: return "Btrfs";
+        case XFS_SUPER_MAGIC: return "XFS";
+        case F2FS_SUPER_MAGIC: return "F2FS";
+        case JFS_SUPER_MAGIC: return "JFS";
+        case MSDOS_SUPER_MAGIC: return "FAT16/32";
+        case EXFAT_SUPER_MAGIC: return "exFAT";
+        case kNtfsMagic: return "NTFS";
+        case OVERLAYFS_SUPER_MAGIC: return "overlayfs";
+        case TMPFS_MAGIC: return "tmpfs";
+        case RAMFS_MAGIC: return "ramfs";
+        case NFS_SUPER_MAGIC: return "NFS";
+        case FUSE_SUPER_MAGIC: return "FUSE";
+        case EROFS_SUPER_MAGIC_V1: return "EROFS";
+        case SQUASHFS_MAGIC: return "squashfs";
+        case CRAMFS_MAGIC: return "cramfs";
+        case REISERFS_SUPER_MAGIC: return "ReiserFS";
+        case NILFS_SUPER_MAGIC: return "NILFS2";
+        case OCFS2_SUPER_MAGIC: return "OCFS2";
+        case CEPH_SUPER_MAGIC: return "CephFS";
+        case CIFS_SUPER_MAGIC: return "CIFS/SMB";
+        default: return "Unknown";
+    }
+}
+
+Policy policy_for_magic(long type) {
+    switch (type) {
+        case EXT4_SUPER_MAGIC:
+        case BTRFS_SUPER_MAGIC:
+        case XFS_SUPER_MAGIC:
+        case F2FS_SUPER_MAGIC:
+            return Policy::Native;
+        // No native per-file mechanism on Linux; best-effort copy only,
+        // with an explicit warning (metadata may not round-trip).
+        case JFS_SUPER_MAGIC:
+        case MSDOS_SUPER_MAGIC:
+        case EXFAT_SUPER_MAGIC:
+        case kNtfsMagic:
+        case REISERFS_SUPER_MAGIC:
+        case NILFS_SUPER_MAGIC:
+        case OCFS2_SUPER_MAGIC:
+        case CEPH_SUPER_MAGIC:
+        case CIFS_SUPER_MAGIC:
+            return Policy::GenericWarn;
+        // Meaningless (memory filesystems), stacked/network layouts owned
+        // elsewhere, or read-only by design: refuse rather than copy.
+        case OVERLAYFS_SUPER_MAGIC:
+        case TMPFS_MAGIC:
+        case RAMFS_MAGIC:
+        case NFS_SUPER_MAGIC:
+        case FUSE_SUPER_MAGIC:
+        case EROFS_SUPER_MAGIC_V1:
+        case SQUASHFS_MAGIC:
+        case CRAMFS_MAGIC:
+            return Policy::Refuse;
+        default:
+            return Policy::Refuse;  // unrecognised: never silently copy
+    }
+}
+
+namespace {
+std::string policy_note(long type, Policy policy) {
+    switch (policy) {
+        case Policy::Native: return "filesystem-native per-file handler";
+        case Policy::GenericWarn:
+            return "no native per-file defragmentation mechanism on Linux; "
+                   "best-effort copy-and-rename only (no contiguity guarantee, "
+                   "inode changes, metadata may not round-trip)";
+        case Policy::Refuse:
+            if (type == TMPFS_MAGIC || type == RAMFS_MAGIC)
+                return "memory filesystem: there are no disk extents to defragment";
+            if (type == EROFS_SUPER_MAGIC_V1 || type == SQUASHFS_MAGIC || type == CRAMFS_MAGIC)
+                return "read-only filesystem by design";
+            if (type == OVERLAYFS_SUPER_MAGIC)
+                return "stacked filesystem: layout belongs to the upper layer, "
+                       "which statfs on the overlay path does not identify";
+            if (type == NFS_SUPER_MAGIC || type == FUSE_SUPER_MAGIC)
+                return "layout is owned by the server/daemon; a local copy is "
+                       "not defragmentation";
+            return "unrecognised filesystem; refusing rather than guessing "
+                   "(--allow-generic-fallback overrides)";
+    }
+    return {};
+}
+} // namespace
+
+FsInfo detect_filesystem(const fs::path& path) {
+    FsInfo info;
+    struct stat st {};
+    if (stat(path.c_str(), &st) != 0) return info;
+    // Cache keyed by st_dev (P1), not by parent-path string: bind mounts and
+    // mount points inside a directory can no longer return a stale type for
+    // a different filesystem. Only type/name/policy are cached; read-only
+    // state and block size are read fresh so a remount is visible.
+    static std::unordered_map<dev_t, FsInfo> cache;
+    static std::mutex cache_mutex;
+    struct statfs sfs {};
+    if (statfs(path.c_str(), &sfs) != 0) return info;
+    info.detection_ok = true;
+    info.type = static_cast<long>(sfs.f_type);
+    info.read_only = (sfs.f_flags & ST_RDONLY) != 0;
+    info.block_size = sfs.f_bsize > 0 ? static_cast<std::uint64_t>(sfs.f_bsize) : 4096;
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        const auto found = cache.find(st.st_dev);
+        if (found != cache.end() && found->second.type == info.type) {
+            info.name = found->second.name;
+            info.policy = found->second.policy;
+            info.note = found->second.note;
+            return info;
         }
     }
+    info.name = fs_name_for_magic(info.type);
+    info.policy = policy_for_magic(info.type);
+    info.note = policy_note(info.type, info.policy);
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        cache[st.st_dev] = info;
+    }
+    return info;
+}
 
-private:
-    static std::unordered_map<std::string, long>& cache() {
-        static std::unordered_map<std::string, long> instance;
-        return instance;
-    }
-    static std::mutex& cache_mutex() {
-        static std::mutex instance;
-        return instance;
-    }
-};
+long get_fs_type(const fs::path& path) {
+    const FsInfo info = detect_filesystem(path);
+    return info.detection_ok ? info.type : 0;
+}
+std::string get_fs_name(long type) { return fs_name_for_magic(type); }
+
+int media_rotational(const fs::path& path) {
+    struct stat st {};
+    if (stat(path.c_str(), &st) != 0) return -1;
+    const std::string sysfs = "/sys/dev/block/" +
+        std::to_string(static_cast<unsigned>(major(st.st_dev))) + ":" +
+        std::to_string(static_cast<unsigned>(minor(st.st_dev))) +
+        "/queue/rotational";
+    FILE* f = std::fopen(sysfs.c_str(), "r");
+    if (!f) return -1;
+    int value = -1;
+    const int scanned = std::fscanf(f, "%d", &value);
+    std::fclose(f);
+    return scanned == 1 ? value : -1;
+}
 
 class Defragmenter {
 public:
     virtual ~Defragmenter() = default;
-    virtual bool defragment(const fs::path&, ProgressCallback) = 0;
+    virtual Result defragment(const fs::path&, ProgressCallback, const Options&) = 0;
+    // Legacy bool convenience used by older tests/callers.
+    bool defragment(const fs::path& path, ProgressCallback callback) {
+        return defragment(path, callback, Options{}).succeeded();
+    }
 };
 
 // Temporary files are created as "." + filename + suffix + "XXXXXX" beside
@@ -241,7 +410,19 @@ static bool copy_extent(int source, int destination, off_t offset, off_t length,
 
 class GenericDefragmenter final : public Defragmenter {
 public:
-    bool defragment(const fs::path& path, ProgressCallback callback) override {
+    using Defragmenter::defragment;
+    Result defragment(const fs::path& path, ProgressCallback callback, const Options&) override {
+        const bool ok = run(path, callback);
+        Result r = make_result(ok ? Status::Unchanged : Status::Failed, "generic",
+            ok ? "best-effort copy-and-rename completed (no contiguity guarantee; inode changed)"
+               : "generic copy-and-rename failed; original left untouched",
+            ok ? 0 : errno);
+        r.preserves_inode = false;
+        r.may_break_reflinks = true;
+        return r;
+    }
+private:
+    bool run(const fs::path& path, ProgressCallback callback) {
         // O_NOATIME avoids updating the source's atime; fall back without it
         // when the caller lacks permission to use it (EPERM).
         int source_fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NOATIME);
@@ -301,7 +482,10 @@ public:
         }
 
         std::vector<char> buffer(1024 * 1024);
-        bool use_copy_file_range = true;
+        // Deliberately no copy_file_range: on reflink-capable filesystems it may
+        // share the original fragmented extents, making the "copy" a no-op
+        // layout-wise. A real read/write copy allocates fresh extents.
+        bool use_copy_file_range = false;
         bool sparse_supported = true;
         off_t pos = 0;
         int last_reported = -1;
@@ -378,13 +562,25 @@ public:
         struct stat after_copy{};
         if (fstat(source.get(), &after_copy) != 0 || original.st_dev != after_copy.st_dev || original.st_ino != after_copy.st_ino ||
             original.st_size != after_copy.st_size || original.st_mtim.tv_sec != after_copy.st_mtim.tv_sec ||
-            original.st_mtim.tv_nsec != after_copy.st_mtim.tv_nsec || original.st_ctim.tv_sec != after_copy.st_ctim.tv_sec ||
-            original.st_ctim.tv_nsec != after_copy.st_ctim.tv_nsec) {
-            std::cerr << "Source changed while it was being copied; leaving original untouched.\n";
+            original.st_mtim.tv_nsec != after_copy.st_mtim.tv_nsec) {
+            // ctime is deliberately not compared: reading the source can
+            // update atime (where O_NOATIME is not honoured), which moves
+            // ctime without any content change. Size+mtime+identity is
+            // the content-change signal.
+            std::cerr << "Source changed while it was being copied; leaving original untouched."
+                          << " size " << original.st_size << "->" << after_copy.st_size
+                          << " mtime " << original.st_mtim.tv_sec << '.' << original.st_mtim.tv_nsec
+                          << "->" << after_copy.st_mtim.tv_sec << '.' << after_copy.st_mtim.tv_nsec
+                          << " ctime " << original.st_ctim.tv_sec << '.' << original.st_ctim.tv_nsec
+                          << "->" << after_copy.st_ctim.tv_sec << '.' << after_copy.st_ctim.tv_nsec << "\n";
             cleanup();
             return false;
         }
-        if (fchown(destination.get(), original.st_uid, original.st_gid) != 0 ||
+        struct stat dest_stat {};
+        const bool ownership_matches = fstat(destination.get(), &dest_stat) == 0 &&
+            dest_stat.st_uid == original.st_uid && dest_stat.st_gid == original.st_gid;
+        if ((!ownership_matches &&
+             fchown(destination.get(), original.st_uid, original.st_gid) != 0) ||
             fchmod(destination.get(), original.st_mode & 07777) != 0) {
             std::cerr << "Unable to preserve ownership or permissions: " << std::strerror(errno) << '\n';
             cleanup();
@@ -428,274 +624,630 @@ public:
     }
 };
 
+// --- Extent collection / analysis reduction (P1) ---------------------------
+namespace {
+// Page FIEMAP over an open fd. Returns false when FIEMAP is unsupported
+// (EOPNOTSUPP/ENOSYS/EINVAL) so callers can use the SEEK_DATA fallback.
+bool collect_extents(int fd, std::vector<ExtentInfo>& out) {
+    constexpr std::uint32_t max_extents = 512;
+    std::vector<char> buffer(sizeof(struct fiemap) + max_extents * sizeof(struct fiemap_extent));
+    struct fiemap* fm = reinterpret_cast<struct fiemap*>(buffer.data());
+    std::uint64_t start = 0;
+    while (true) {
+        std::memset(fm, 0, buffer.size());
+        fm->fm_start = start;
+        fm->fm_length = UINT64_MAX;
+        fm->fm_flags = FIEMAP_FLAG_SYNC;
+        fm->fm_extent_count = max_extents;
+        if (ioctl(fd, FS_IOC_FIEMAP, fm) != 0) return false;
+        if (fm->fm_mapped_extents == 0) return true;
+        bool last_seen = false;
+        for (std::uint32_t i = 0; i < fm->fm_mapped_extents; ++i) {
+            const struct fiemap_extent& e = fm->fm_extents[i];
+            out.push_back(ExtentInfo{e.fe_logical, e.fe_physical, e.fe_length, e.fe_flags});
+            if ((e.fe_flags & FIEMAP_EXTENT_LAST) != 0) last_seen = true;
+        }
+        if (last_seen || fm->fm_mapped_extents < max_extents) return true;
+        const ExtentInfo& last = out.back();
+        start = last.logical + last.length;
+    }
+}
+} // namespace
+
+Analysis reduce_extents(const std::vector<ExtentInfo>& extents,
+                        std::uint64_t file_size, std::uint64_t block_size) {
+    Analysis a;
+    a.ok = true;
+    a.file_size = file_size;
+    a.raw_extent_count = extents.size();
+    if (block_size == 0) block_size = 4096;
+    // Ideal: ext4's maximum extent is 128 MiB at 4 KiB blocks; using that as
+    // the target extent size keeps ideally-laid-out large files from being
+    // reported fragmented merely for exceeding one extent-tree entry.
+    constexpr std::uint64_t kTargetExtentBytes = 128ULL * 1024 * 1024;
+    a.ideal_extent_count = file_size == 0 ? 0
+        : std::max<std::uint64_t>(1, (file_size + kTargetExtentBytes - 1) / kTargetExtentBytes);
+    std::uint64_t merged = 0;
+    for (std::size_t i = 0; i < extents.size(); ++i) {
+        const ExtentInfo& e = extents[i];
+        a.total_blocks += (e.length + block_size - 1) / block_size;
+        if (e.flags & FIEMAP_EXTENT_SHARED) a.shared = true;
+        if (e.flags & (FIEMAP_EXTENT_DATA_INLINE | FIEMAP_EXTENT_DATA_TAIL)) a.inline_data = true;
+        if (e.flags & (FIEMAP_EXTENT_ENCODED | FIEMAP_EXTENT_DATA_ENCRYPTED)) a.encoded = true;
+        if (e.flags & FIEMAP_EXTENT_UNWRITTEN) a.unwritten = true;
+        if (e.flags & FIEMAP_EXTENT_DELALLOC) a.delalloc = true;
+        if (e.flags & FIEMAP_EXTENT_NOT_ALIGNED) a.not_aligned = true;
+        bool adjacent = false;
+        if (i > 0) {
+            const ExtentInfo& prev = extents[i - 1];
+            // Physically and logically contiguous neighbours are one run on
+            // disk, however the extent tree chose to split them. Unknown
+            // physical locations (delalloc, physical==0) never merge.
+            adjacent = prev.physical != 0 && e.physical != 0 &&
+                       prev.physical + prev.length == e.physical &&
+                       prev.logical + prev.length == e.logical;
+        }
+        if (!adjacent) ++merged;
+    }
+    a.extent_count = merged;
+    a.fragmented = merged > a.ideal_extent_count;
+    a.fragmentation_score = a.ideal_extent_count == 0 ? 0.0
+        : static_cast<double>(merged) / static_cast<double>(a.ideal_extent_count);
+    return a;
+}
+
+std::uint64_t blocks_for_bytes(std::uint64_t bytes, std::uint64_t block_size) {
+    if (block_size == 0) block_size = 4096;
+    return (bytes + block_size - 1) / block_size;
+}
+
+std::vector<MoveChunk> plan_ext4_moves(std::uint64_t total_blocks,
+                                       std::uint64_t max_chunk_blocks) {
+    std::vector<MoveChunk> chunks;
+    if (max_chunk_blocks == 0) max_chunk_blocks = 32768;
+    for (std::uint64_t done = 0; done < total_blocks;) {
+        const std::uint64_t len = std::min(max_chunk_blocks, total_blocks - done);
+        chunks.push_back(MoveChunk{done, done, len});
+        done += len;
+    }
+    return chunks;
+}
+
 class Ext4Defragmenter final : public Defragmenter {
 public:
-    bool defragment(const fs::path& path, ProgressCallback callback) override {
+    using Defragmenter::defragment;
+    Result defragment(const fs::path& path, ProgressCallback callback, const Options&) override {
+        auto fail = [](const std::string& msg, int err) {
+            log_error(msg);
+            Result r = make_result(Status::Failed, "ext4", msg, err);
+            r.preserves_inode = true;
+            return r;
+        };
         FileDescriptor file(open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW));
-        if (file.get() < 0) {
-            log_error(std::string("Cannot open file for ext4 defragmentation: ") + path.string() +
-                      ": " + std::strerror(errno));
-            return false;
-        }
-        struct stat st{};
-        if (fstat(file.get(), &st) != 0) {
-            log_error(std::string("Cannot stat file for ext4 defragmentation: ") + path.string() +
-                      ": " + std::strerror(errno));
-            return false;
-        }
-        if (!S_ISREG(st.st_mode) || st.st_size == 0) {
-            log_error(std::string("Ext4 defragmentation requires a non-empty regular file: ") + path.string());
-            return false;
-        }
+        if (file.get() < 0)
+            return fail("Cannot open file for ext4 defragmentation: " + path.string() +
+                        ": " + std::strerror(errno), errno);
+        struct stat st {};
+        if (fstat(file.get(), &st) != 0)
+            return fail("Cannot stat file for ext4 defragmentation: " + path.string() +
+                        ": " + std::strerror(errno), errno);
+        if (!S_ISREG(st.st_mode) || st.st_size == 0)
+            return fail("Ext4 defragmentation requires a non-empty regular file: " + path.string(), EINVAL);
+        const FsInfo info = detect_filesystem(path);
+        const std::uint64_t block_size = info.block_size;
         const std::string filename = path.filename().string();
-        if (!temp_pattern_fits(filename, ".donor-")) {
-            log_error(std::string("File name too long to create an ext4 donor file beside it "
-                                  "(temporary name would exceed NAME_MAX=") +
-                      std::to_string(NAME_MAX) + "): " + path.string());
-            return false;
-        }
+        if (!temp_pattern_fits(filename, ".donor-"))
+            return fail("File name too long to create an ext4 donor file beside it: " + path.string(), ENAMETOOLONG);
         fs::path donor_path = path.parent_path() / ("." + filename + ".donor-XXXXXX");
         std::string pattern(donor_path.string());
         std::vector<char> writable(pattern.begin(), pattern.end());
         writable.push_back('\0');
         FileDescriptor donor(mkstemp(writable.data()));
-        if (donor.get() < 0) {
-            log_error(std::string("Cannot create ext4 donor file beside source: ") + path.string() +
-                      ": " + std::strerror(errno));
-            return false;
-        }
+        if (donor.get() < 0)
+            return fail("Cannot create ext4 donor file beside source: " + path.string() +
+                        ": " + std::strerror(errno), errno);
         const fs::path donor_name(writable.data());
-        const int alloc_result = posix_fallocate(donor.get(), 0, st.st_size);
-        if (alloc_result != 0) {
-            unlink(donor_name.c_str());
-            if (alloc_result == ENOSPC) {
-                log_error(std::string("Not enough free space to allocate the ext4 donor file for ") +
-                          path.string() + " (needs " + std::to_string(st.st_size) +
-                          " bytes): " + std::strerror(alloc_result) +
-                          "; falling back to the generic copy.");
-            } else {
-                log_error(std::string("Cannot allocate ext4 donor file for ") + path.string() +
-                          ": " + std::strerror(alloc_result));
-            }
-            return false;
-        }
-        move_extent request{};
-        request.donor_fd = static_cast<__u32>(donor.get());
-        request.len = static_cast<__u64>(st.st_size);
-        const bool ok = ioctl(file.get(), EXT4_IOC_MOVE_EXT, &request) == 0;
-        const int ioctl_error = errno;
-        close(donor.release());
+        // Unlink immediately (e4defrag procedure): the donor exists only as
+        // an open fd, so a crash cannot leave a stray visible file behind.
         unlink(donor_name.c_str());
-        if (!ok) {
-            log_error(std::string("Ext4 extent move failed for ") + path.string() +
-                      ": " + std::strerror(ioctl_error) + "; falling back to the generic copy.");
-            return false;
+        const int alloc_result = posix_fallocate(donor.get(), 0, st.st_size);
+        if (alloc_result != 0)
+            return fail("Cannot allocate ext4 donor file for " + path.string() + " (needs " +
+                        std::to_string(st.st_size) + " bytes): " + std::strerror(alloc_result),
+                        alloc_result);
+        // P0 donor check: only move if the donor layout actually improves
+        // on the target. fallocate success alone guarantees nothing.
+        std::vector<ExtentInfo> target_extents, donor_extents;
+        const bool have_target = collect_extents(file.get(), target_extents);
+        const bool have_donor = collect_extents(donor.get(), donor_extents);
+        if (have_target && have_donor) {
+            const Analysis target = reduce_extents(target_extents,
+                static_cast<std::uint64_t>(st.st_size), block_size);
+            const Analysis donor_a = reduce_extents(donor_extents,
+                static_cast<std::uint64_t>(st.st_size), block_size);
+            if (donor_a.extent_count >= target.extent_count) {
+                Result r = make_result(Status::Unchanged, "ext4",
+                    "donor layout (" + std::to_string(donor_a.extent_count) +
+                    " extents) does not improve on target (" +
+                    std::to_string(target.extent_count) +
+                    " extents); free space is too fragmented, nothing moved");
+                r.preserves_inode = true;
+                return r;
+            }
+        }
+        // P0 units fix: move_extent orig_start/donor_start/len/moved_len are
+        // in filesystem BLOCKS (linux/ext4.h), not bytes. Move in chunks of
+        // at most 32768 blocks and honour moved_len for partial moves.
+        const std::uint64_t total_blocks =
+            blocks_for_bytes(static_cast<std::uint64_t>(st.st_size), block_size);
+        for (const MoveChunk& chunk : plan_ext4_moves(total_blocks, 32768)) {
+            std::uint64_t done = 0;
+            while (done < chunk.len) {
+                move_extent request {};
+                request.donor_fd = static_cast<__u32>(donor.get());
+                request.orig_start = chunk.orig_start + done;
+                request.donor_start = chunk.donor_start + done;
+                request.len = chunk.len - done;
+                if (ioctl(file.get(), EXT4_IOC_MOVE_EXT, &request) != 0) {
+                    const int err = errno;
+                    return fail("Ext4 extent move failed for " + path.string() + " at block " +
+                                std::to_string(request.orig_start) + ": " + std::strerror(err) +
+                                (err == EOPNOTSUPP
+                                     ? " (ext2/ext3 and fscrypt-encrypted files do not support MOVE_EXT)"
+                                     : ""), err);
+                }
+                if (request.moved_len == 0)
+                    return fail("Ext4 extent move made no progress for " + path.string() +
+                                " at block " + std::to_string(request.orig_start), EIO);
+                done += request.moved_len;
+            }
+            if (callback && total_blocks > 0)
+                callback(static_cast<int>((chunk.orig_start + chunk.len) * 100 / total_blocks),
+                         100, filename);
         }
         if (callback) callback(100, 100, filename);
-        return true;
+        Result r = make_result(Status::Unchanged, "ext4", "ext4 extent move completed");
+        r.preserves_inode = true;
+        return r;
     }
 };
 
 class BtrfsDefragmenter final : public Defragmenter {
 public:
-    bool defragment(const fs::path& path, ProgressCallback callback) override {
-        FileDescriptor file(open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    using Defragmenter::defragment;
+    Result defragment(const fs::path& path, ProgressCallback callback, const Options&) override {
+        FileDescriptor file(open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW));
         if (file.get() < 0) {
-            log_error(std::string("Cannot open file for btrfs defragmentation: ") + path.string() +
-                      ": " + std::strerror(errno));
-            return false;
+            const int err = errno;
+            log_error("Cannot open file for btrfs defragmentation: " + path.string() +
+                      ": " + std::strerror(err));
+            Result r = make_result(Status::Failed, "btrfs",
+                "cannot open file for btrfs defragmentation: " + std::string(std::strerror(err)), err);
+            r.preserves_inode = true; r.may_break_reflinks = true;
+            return r;
         }
-        btrfs_ioctl_defrag_range_args args{};
+        // Btrfs defragmentation rewrites extents and breaks reflink/snapshot
+        // sharing, increasing space usage. Say so before doing it.
+        log_warning("Btrfs defragmentation of " + path.string() +
+                    " will break reflink/snapshot sharing of its extents and may increase space usage.");
+        btrfs_ioctl_defrag_range_args args {};
         args.start = 0;
         args.len = UINT64_MAX;
+        args.flags = BTRFS_DEFRAG_RANGE_START_IO;
+        args.extent_thresh = 256 * 1024;  // kernel default target, made explicit
         if (ioctl(file.get(), BTRFS_IOC_DEFRAG_RANGE, &args) != 0) {
-            log_error(std::string("Btrfs defragmentation failed for ") + path.string() +
-                      ": " + std::strerror(errno) + "; falling back to the generic copy.");
-            return false;
+            const int err = errno;
+            log_error("Btrfs defragmentation failed for " + path.string() +
+                      ": " + std::strerror(err));
+            Result r = make_result(Status::Failed, "btrfs",
+                "btrfs defragmentation failed: " + std::string(std::strerror(err)), err);
+            r.preserves_inode = true; r.may_break_reflinks = true;
+            return r;
         }
+        fsync(file.get());
         if (callback) callback(100, 100, path.filename().string());
-        return true;
+        Result r = make_result(Status::Unchanged, "btrfs",
+            "btrfs defragmentation completed (target extent size is advisory; reflinks broken)");
+        r.preserves_inode = true; r.may_break_reflinks = true;
+        return r;
     }
 };
+
+class F2fsDefragmenter final : public Defragmenter {
+public:
+    using Defragmenter::defragment;
+    Result defragment(const fs::path& path, ProgressCallback callback, const Options&) override {
+        auto fail = [](const std::string& msg, int err) {
+            log_error(msg);
+            Result r = make_result(Status::Failed, "f2fs", msg, err);
+            r.preserves_inode = true;
+            return r;
+        };
+#ifndef DEFRAG_HAVE_F2FS_H
+        (void)path; (void)callback;
+        return fail("F2FS handler unavailable: built without linux/f2fs.h", ENOSYS);
+#else
+        FileDescriptor file(open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW));
+        if (file.get() < 0)
+            return fail("Cannot open file for F2FS defragmentation: " + path.string() +
+                        ": " + std::strerror(errno), errno);
+        struct stat st {};
+        if (fstat(file.get(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size == 0)
+            return fail("F2FS defragmentation requires a non-empty regular file: " + path.string(), EINVAL);
+        // F2FS is log-structured for flash: defragmenting rewrites blocks
+        // into fresh segments and leaves holes for GC. That trades write
+        // amplification for sequential-read layout; it is opt-in by virtue
+        // of running this tool on the file, but the cost is stated.
+        log_warning("F2FS defragmentation of " + path.string() +
+                    " rewrites blocks on flash storage (write amplification); "
+                    "consider whether sequential layout is worth the erase cycles.");
+        f2fs_defragment range {};
+        range.start = 0;
+        range.len = static_cast<__u64>(st.st_size);
+        if (ioctl(file.get(), F2FS_IOC_DEFRAGMENT, &range) != 0) {
+            const int err = errno;
+            return fail("F2FS defragmentation failed for " + path.string() + ": " +
+                        std::strerror(err) +
+                        (err == EPERM
+                             ? " (the ioctl historically required CAP_SYS_ADMIN; "
+                               "current-kernel privilege requirement is unverified)"
+                             : ""), err);
+        }
+        if (callback) callback(100, 100, path.filename().string());
+        Result r = make_result(Status::Unchanged, "f2fs", "F2FS defragmentation completed");
+        r.preserves_inode = true;
+        return r;
+#endif
+    }
+};
+
+namespace {
+// Resolve xfs_fsr to an absolute path (P3 privilege model). When running
+// as root, PATH is ignored entirely and only fixed system directories are
+// searched, so a user-controlled PATH cannot substitute the binary. As a
+// non-root user PATH is honoured (tests and per-user installs rely on it),
+// but the resolved absolute path is what gets executed.
+std::string resolve_xfs_fsr() {
+    auto usable = [](const std::string& candidate) {
+        struct stat st {};
+        return stat(candidate.c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
+               access(candidate.c_str(), X_OK) == 0;
+    };
+    const char* fixed[] = {"/usr/sbin/xfs_fsr", "/sbin/xfs_fsr",
+                           "/usr/bin/xfs_fsr", "/bin/xfs_fsr"};
+    for (const char* candidate : fixed)
+        if (usable(candidate)) return candidate;
+    if (geteuid() == 0) return {};
+    const char* path_env = std::getenv("PATH");
+    if (!path_env) return {};
+    std::string rest = path_env;
+    while (!rest.empty()) {
+        const std::size_t colon = rest.find(':');
+        std::string dir = rest.substr(0, colon);
+        rest = colon == std::string::npos ? std::string{} : rest.substr(colon + 1);
+        if (dir.empty()) dir = ".";
+        const std::string candidate = dir + "/xfs_fsr";
+        if (usable(candidate)) return candidate;
+    }
+    return {};
+}
+} // namespace
 
 class XfsDefragmenter final : public Defragmenter {
 public:
-    bool defragment(const fs::path& path, ProgressCallback callback) override {
-        struct stat original{};
-        if (lstat(path.c_str(), &original) != 0 || !S_ISREG(original.st_mode)) {
-            std::cerr << "XFS defragmentation requires a regular, non-symlink file.\n";
-            return false;
-        }
+    using Defragmenter::defragment;
+    Result defragment(const fs::path& path, ProgressCallback callback, const Options& options) override {
+        auto fail = [](const std::string& msg, int err) {
+            log_error(msg);
+            Result r = make_result(Status::Failed, "xfs", msg, err);
+            r.preserves_inode = true;
+            return r;
+        };
+        struct stat original {};
+        if (lstat(path.c_str(), &original) != 0 || !S_ISREG(original.st_mode))
+            return fail("XFS defragmentation requires a regular, non-symlink file: " + path.string(), EINVAL);
         std::error_code ec;
         const fs::path absolute_path = fs::canonical(path, ec);
-        if (ec) {
-            std::cerr << "Cannot resolve XFS file path: " << ec.message() << '\n';
-            return false;
-        }
-        struct stat canonical_stat{};
-        if (stat(absolute_path.c_str(), &canonical_stat) != 0 || canonical_stat.st_dev != original.st_dev ||
-            canonical_stat.st_ino != original.st_ino) {
-            std::cerr << "XFS file path changed during validation.\n";
-            return false;
-        }
-
+        if (ec) return fail("Cannot resolve XFS file path: " + ec.message(), EINVAL);
+        struct stat canonical_stat {};
+        if (stat(absolute_path.c_str(), &canonical_stat) != 0 ||
+            canonical_stat.st_dev != original.st_dev ||
+            canonical_stat.st_ino != original.st_ino)
+            return fail("XFS file path changed during validation: " + path.string(), EINVAL);
+        const std::string fsr = resolve_xfs_fsr();
+        if (fsr.empty())
+            return fail("xfs_fsr not found in a trusted location (install xfsprogs" +
+                        std::string(geteuid() == 0 ? "; as root PATH is ignored" : "") + ")", ENOENT);
+        // Capture diagnostics (P3) instead of discarding them to /dev/null:
+        // "no improvement", "insufficient space" and "not installed" must
+        // be distinguishable.
+        int pipe_fds[2];
+        if (pipe(pipe_fds) != 0)
+            return fail("Cannot create pipe for xfs_fsr output: " + std::string(std::strerror(errno)), errno);
         posix_spawn_file_actions_t actions;
         int result = posix_spawn_file_actions_init(&actions);
-        if (result != 0) {
-            std::cerr << "Cannot prepare xfs_fsr invocation: " << std::strerror(result) << '\n';
-            return false;
-        }
-        result = posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
-        if (result == 0) result = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+        if (result == 0) result = posix_spawn_file_actions_adddup2(&actions, pipe_fds[1], STDOUT_FILENO);
+        if (result == 0) result = posix_spawn_file_actions_adddup2(&actions, pipe_fds[1], STDERR_FILENO);
+        if (result == 0) result = posix_spawn_file_actions_addclose(&actions, pipe_fds[0]);
+        if (result == 0) result = posix_spawn_file_actions_addclose(&actions, pipe_fds[1]);
         if (result != 0) {
             posix_spawn_file_actions_destroy(&actions);
-            std::cerr << "Cannot configure xfs_fsr output: " << std::strerror(result) << '\n';
-            return false;
+            close(pipe_fds[0]); close(pipe_fds[1]);
+            return fail("Cannot prepare xfs_fsr invocation: " + std::string(std::strerror(result)), result);
         }
-
+        std::string program = fsr;
         std::string filename = absolute_path.string();
-        char* arguments[] = {const_cast<char*>("xfs_fsr"), filename.data(), nullptr};
+        char* arguments[] = {program.data(), filename.data(), nullptr};
         pid_t child = -1;
-        result = posix_spawnp(&child, "xfs_fsr", &actions, nullptr, arguments, environ);
+        result = posix_spawn(&child, program.c_str(), &actions, nullptr, arguments, environ);
         posix_spawn_file_actions_destroy(&actions);
+        close(pipe_fds[1]);
         if (result != 0) {
-            std::cerr << "Unable to start xfs_fsr (install xfsprogs): " << std::strerror(result) << '\n';
-            return false;
+            close(pipe_fds[0]);
+            return fail("Unable to start xfs_fsr: " + std::string(std::strerror(result)), result);
         }
-
+        // Drain output while waiting, with a timeout so a hung xfs_fsr
+        // cannot hang the whole scan.
+        std::string output;
+        const auto deadline = std::chrono::steady_clock::now() +
+            std::chrono::seconds(options.xfs_timeout_seconds > 0 ? options.xfs_timeout_seconds : 0);
+        bool timed_out = false;
         int status = 0;
-        pid_t waited;
-        do {
-            waited = waitpid(child, &status, 0);
-        } while (waited < 0 && errno == EINTR);
-        if (waited < 0) {
-            std::cerr << "Unable to wait for xfs_fsr: " << std::strerror(errno) << '\n';
-            return false;
+        bool reaped = false;
+        while (!reaped) {
+            struct pollfd pfd {pipe_fds[0], POLLIN, 0};
+            const int ready = poll(&pfd, 1, 200);
+            if (ready > 0 && (pfd.revents & (POLLIN | POLLHUP)) != 0) {
+                char buf[4096];
+                const ssize_t n = read(pipe_fds[0], buf, sizeof(buf));
+                if (n > 0 && output.size() < 65536)
+                    output.append(buf, static_cast<std::size_t>(n));
+            }
+            const pid_t waited = waitpid(child, &status, WNOHANG);
+            if (waited == child) reaped = true;
+            if (!reaped && options.xfs_timeout_seconds > 0 &&
+                std::chrono::steady_clock::now() > deadline) {
+                timed_out = true;
+                kill(child, SIGTERM);
+                std::this_thread::sleep_for(std::chrono::seconds(5));
+                if (waitpid(child, &status, WNOHANG) == 0) {
+                    kill(child, SIGKILL);
+                    waitpid(child, &status, 0);
+                }
+                reaped = true;
+            }
         }
-        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-            std::cerr << "xfs_fsr failed for " << path << '\n';
-            return false;
-        }
+        close(pipe_fds[0]);
+        while (!output.empty() && (output.back() == '\n' || output.back() == '\r')) output.pop_back();
+        if (timed_out)
+            return fail("xfs_fsr timed out after " +
+                        std::to_string(options.xfs_timeout_seconds) + "s for " + path.string() +
+                        (output.empty() ? "" : ": " + output), ETIMEDOUT);
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+            return fail("xfs_fsr failed for " + path.string() +
+                        (output.empty() ? "" : ": " + output), EIO);
+        if (!output.empty()) log_info("xfs_fsr: " + output);
         if (callback) callback(100, 100, path.filename().string());
-        return true;
+        Result r = make_result(Status::Unchanged, "xfs",
+            "xfs_fsr completed" + (output.empty() ? std::string{} : ": " + output));
+        r.preserves_inode = true;
+        return r;
     }
 };
 
-// Fragmentation analysis using FIEMAP. Read-only: no writes are made.
-// extent_count is the number of mapped extents (0 or 1 means contiguous);
-// total_blocks counts filesystem blocks (st_blksize units) covered by those
-// extents. Filesystems without FIEMAP support (for example tmpfs) fall back
-// to counting data extents with SEEK_DATA/SEEK_HOLE. Returns false on
-// error (for example, a non-regular file, or a filesystem where neither
-// mechanism works).
-bool analyze_file(const fs::path& path, std::uint64_t& extent_count, std::uint64_t& total_blocks) {
-    extent_count = 0;
-    total_blocks = 0;
+// Fragmentation analysis v2 (P1). Read-only. FIEMAP extents are reduced by
+// reduce_extents (physical adjacency merged, ideal count, flags surfaced).
+// Filesystems without FIEMAP fall back to SEEK_DATA/SEEK_HOLE data runs,
+// explicitly labelled a different metric.
+bool analyze_detailed(const fs::path& path, Analysis& analysis) {
+    analysis = Analysis{};
     FileDescriptor file(open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
     if (file.get() < 0) {
-        log_error(std::string("Cannot open file for fragmentation analysis: ") + path.string() +
+        log_error("Cannot open file for fragmentation analysis: " + path.string() +
                   ": " + std::strerror(errno));
         return false;
     }
-    struct stat st{};
+    struct stat st {};
     if (fstat(file.get(), &st) != 0) {
-        log_error(std::string("Cannot stat file for fragmentation analysis: ") + path.string() +
+        log_error("Cannot stat file for fragmentation analysis: " + path.string() +
                   ": " + std::strerror(errno));
         return false;
     }
     if (!S_ISREG(st.st_mode)) {
-        log_error(std::string("Fragmentation analysis requires a regular file: ") + path.string());
+        log_error("Fragmentation analysis requires a regular file: " + path.string());
         return false;
     }
-    const std::uint64_t block_size = st.st_blksize > 0 ? static_cast<std::uint64_t>(st.st_blksize) : 4096;
-    if (st.st_size == 0) return true;
-
-    constexpr std::uint32_t max_extents = 512;
-    std::vector<char> buffer(sizeof(struct fiemap) + max_extents * sizeof(struct fiemap_extent));
-    struct fiemap* fiemap = reinterpret_cast<struct fiemap*>(buffer.data());
-    std::uint64_t start = 0;
-    bool fiemap_supported = true;
-    while (true) {
-        std::memset(fiemap, 0, buffer.size());
-        fiemap->fm_start = start;
-        fiemap->fm_length = UINT64_MAX;
-        fiemap->fm_flags = 0;
-        fiemap->fm_extent_count = max_extents;
-        if (ioctl(file.get(), FS_IOC_FIEMAP, fiemap) != 0) {
-            const int ioctl_error = errno;
-            if (ioctl_error == EOPNOTSUPP || ioctl_error == ENOSYS || ioctl_error == EINVAL) {
-                // Filesystem has no FIEMAP support (for example tmpfs):
-                // fall back to counting data extents with SEEK_DATA/SEEK_HOLE.
-                fiemap_supported = false;
-                break;
-            }
-            log_error(std::string("FIEMAP failed for ") + path.string() +
-                      ": " + std::strerror(ioctl_error));
-            return false;
-        }
-        if (fiemap->fm_mapped_extents == 0) break;
-        bool last_seen = false;
-        for (std::uint32_t i = 0; i < fiemap->fm_mapped_extents; ++i) {
-            const struct fiemap_extent& extent = fiemap->fm_extents[i];
-            ++extent_count;
-            total_blocks += (extent.fe_length + block_size - 1) / block_size;
-            if ((extent.fe_flags & FIEMAP_EXTENT_LAST) != 0) last_seen = true;
-        }
-        if (last_seen || fiemap->fm_mapped_extents < max_extents) break;
-        const struct fiemap_extent& last_extent = fiemap->fm_extents[fiemap->fm_mapped_extents - 1];
-        start = last_extent.fe_logical + last_extent.fe_length;
+    const FsInfo info = detect_filesystem(path);
+    const std::uint64_t block_size = info.detection_ok ? info.block_size : 4096;
+    const std::uint64_t file_size = static_cast<std::uint64_t>(st.st_size);
+    if (st.st_size == 0) {
+        analysis = reduce_extents({}, 0, block_size);
+        return true;
     }
-    if (fiemap_supported) return true;
-
-    // SEEK_DATA/SEEK_HOLE fallback: each contiguous run of data is one
-    // extent. Holes contribute no blocks.
-    extent_count = 0;
-    total_blocks = 0;
+    std::vector<ExtentInfo> extents;
+    if (collect_extents(file.get(), extents)) {
+        analysis = reduce_extents(extents, file_size, block_size);
+        return true;
+    }
+    // SEEK_DATA/SEEK_HOLE fallback: data runs, not physical extents.
+    analysis.ok = true;
+    analysis.file_size = file_size;
+    analysis.data_runs_metric = true;
+    analysis.ideal_extent_count = 1;
     off_t pos = 0;
     while (pos < st.st_size) {
         const off_t data_start = lseek(file.get(), pos, SEEK_DATA);
         if (data_start < 0) {
-            if (errno == ENXIO) break;  // The rest of the file is a hole.
-            log_error(std::string("SEEK_DATA failed for ") + path.string() +
-                      ": " + std::strerror(errno));
+            if (errno == ENXIO) break;
+            log_error("SEEK_DATA failed for " + path.string() + ": " + std::strerror(errno));
+            analysis.ok = false;
             return false;
         }
         const off_t hole_start = lseek(file.get(), data_start, SEEK_HOLE);
         if (hole_start < 0) {
-            log_error(std::string("SEEK_HOLE failed for ") + path.string() +
-                      ": " + std::strerror(errno));
+            log_error("SEEK_HOLE failed for " + path.string() + ": " + std::strerror(errno));
+            analysis.ok = false;
             return false;
         }
-        ++extent_count;
-        total_blocks += (static_cast<std::uint64_t>(hole_start - data_start) + block_size - 1) / block_size;
+        ++analysis.extent_count;
+        ++analysis.raw_extent_count;
+        analysis.total_blocks +=
+            (static_cast<std::uint64_t>(hole_start - data_start) + block_size - 1) / block_size;
         pos = hole_start;
     }
+    analysis.fragmented = analysis.extent_count > 1;
+    analysis.fragmentation_score = static_cast<double>(analysis.extent_count);
     return true;
 }
 
-bool defragment_file(const fs::path& path, ProgressCallback callback) {
-    const long fs_type = FilesystemDetector::get_fs_type(path);
-    bool native = false;
-    bool ok = false;
-    switch (fs_type) {
-        case EXT4_SUPER_MAGIC: { Ext4Defragmenter ext4; ok = ext4.defragment(path, callback); native = true; } break;
-        case BTRFS_SUPER_MAGIC: { BtrfsDefragmenter btrfs; ok = btrfs.defragment(path, callback); native = true; } break;
-        case XFS_SUPER_MAGIC: { XfsDefragmenter xfs; ok = xfs.defragment(path, callback); native = true; } break;
-        default: { GenericDefragmenter generic; ok = generic.defragment(path, callback); } break;
-    }
-    if (ok) return true;
-    if (!native) return false;
-    // Native defragmentation failed (this also covers ext2/ext3, which share
-    // EXT4_SUPER_MAGIC but do not support MOVE_EXT): retry with the generic
-    // copy-based defragmenter instead of giving up.
-    log_warning(std::string("Native defragmentation failed for ") + path.string() + " (" +
-                FilesystemDetector::get_fs_name(fs_type) +
-                "); falling back to the generic copy.");
-    log_info(std::string("Falling back to generic defragmentation for ") + path.string());
-    GenericDefragmenter generic;
-    return generic.defragment(path, callback);
+bool analyze_file(const fs::path& path, std::uint64_t& extent_count,
+                  std::uint64_t& total_blocks) {
+    Analysis analysis;
+    if (!analyze_detailed(path, analysis)) return false;
+    extent_count = analysis.extent_count;
+    total_blocks = analysis.total_blocks;
+    return true;
 }
 
-long get_fs_type(const fs::path& path) { return FilesystemDetector::get_fs_type(path); }
-std::string get_fs_name(long type) { return FilesystemDetector::get_fs_name(type); }
+namespace {
+// Per-file flags that make any handler unsafe or meaningless (P1).
+// Returns an empty string when the file may proceed.
+std::string file_flag_refusal(const fs::path& path) {
+    FileDescriptor file(open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    if (file.get() < 0) return {};  // handler will report the open failure
+    long flags = 0;
+    if (ioctl(file.get(), FS_IOC_GETFLAGS, &flags) != 0) return {};  // unsupported: proceed
+    if (flags & FS_IMMUTABLE_FL) return "file is immutable (FS_IMMUTABLE_FL)";
+    if (flags & FS_APPEND_FL) return "file is append-only (FS_APPEND_FL)";
+#ifdef FS_VERITY_FL
+    if (flags & FS_VERITY_FL) return "file is fs-verity protected; layout is part of its identity";
+#endif
+    if (flags & FS_ENCRYPT_FL)
+        return "file is fscrypt-encrypted; online defragmentation is unsupported "
+               "and a copy could lose the encryption policy";
+    return {};
+}
+
+std::string handler_name_for(long type) {
+    switch (type) {
+        case EXT4_SUPER_MAGIC: return "ext4";
+        case BTRFS_SUPER_MAGIC: return "btrfs";
+        case XFS_SUPER_MAGIC: return "xfs";
+        case F2FS_SUPER_MAGIC: return "f2fs";
+        default: return "generic";
+    }
+}
+} // namespace
+
+Result defragment_file(const fs::path& path, ProgressCallback callback,
+                       const Options& options) {
+    Result result;
+    result.fs = detect_filesystem(path);
+    const FsInfo& info = result.fs;
+    result.handler = handler_name_for(info.type);
+    if (!info.detection_ok) {
+        result.status = Status::Refused;
+        result.message = "cannot detect filesystem for " + path.string() +
+                         "; refusing rather than silently copying";
+        log_error(result.message);
+        return result;
+    }
+    if (info.read_only) {
+        result.status = options.dry_run ? Status::DryRun : Status::Refused;
+        result.message = info.name + " filesystem is mounted read-only: " + path.string();
+        log_error(result.message);
+        return result;
+    }
+    if (const std::string refusal = file_flag_refusal(path); !refusal.empty()) {
+        result.status = options.dry_run ? Status::DryRun : Status::Refused;
+        result.message = refusal + ": " + path.string();
+        log_error(result.message);
+        return result;
+    }
+    const bool native = info.policy == Policy::Native;
+    if (info.policy == Policy::Refuse && !options.allow_generic_fallback) {
+        result.status = options.dry_run ? Status::DryRun : Status::Refused;
+        result.handler = "none";
+        result.message = info.name + ": " + info.note + ": " + path.string();
+        log_error(result.message);
+        return result;
+    }
+    // Before analysis (P0.2): gates the work and makes the outcome honest.
+    const bool have_before = analyze_detailed(path, result.before);
+    if (media_rotational(path) == 0)
+        log_warning(path.string() + " is on solid-state/flash media: defragmentation "
+                    "costs write endurance for little gain; for free-space discard "
+                    "use fstrim (discard is not defragmentation).");
+    if (options.dry_run) {
+        result.status = Status::DryRun;
+        result.message = "dry-run: would use " +
+            std::string(native ? result.handler : "generic") + " handler on " + info.name +
+            " (" + info.note + "); extents " +
+            (have_before ? std::to_string(result.before.extent_count) + " (ideal " +
+                           std::to_string(result.before.ideal_extent_count) + ")"
+                         : std::string("unknown")) +
+            "; nothing written";
+        return result;
+    }
+    if (have_before && !result.before.fragmented && !options.force &&
+        result.before.file_size > 0) {
+        result.status = Status::Unchanged;
+        result.after = result.before;
+        result.message = "already at ideal extent count (" +
+            std::to_string(result.before.extent_count) + "); skipped (use --force to run anyway)";
+        log_info(path.string() + ": " + result.message);
+        return result;
+    }
+    if (!native)
+        log_warning(info.name + ": " + info.note + ": " + path.string());
+
+    auto run_handler = [&](long type) -> Result {
+        switch (type) {
+            case EXT4_SUPER_MAGIC: { Ext4Defragmenter h; return h.defragment(path, callback, options); }
+            case BTRFS_SUPER_MAGIC: { BtrfsDefragmenter h; return h.defragment(path, callback, options); }
+            case XFS_SUPER_MAGIC: { XfsDefragmenter h; return h.defragment(path, callback, options); }
+            case F2FS_SUPER_MAGIC: { F2fsDefragmenter h; return h.defragment(path, callback, options); }
+            default: { GenericDefragmenter h; return h.defragment(path, callback, options); }
+        }
+    };
+
+    Result outcome = native ? run_handler(info.type)
+                            : run_handler(0);  // generic
+    outcome.fs = info;
+    outcome.before = result.before;
+    if (!outcome.succeeded() && native) {
+        if (!options.allow_generic_fallback) {
+            // P0.3: no silent semantic downgrade. The generic copy changes
+            // the inode and breaks reflinks/sharing; that needs opt-in.
+            outcome.message += "; not falling back to the generic copy "
+                               "(inode-changing, best-effort) without "
+                               "--allow-generic-fallback";
+            log_error(outcome.message);
+            return outcome;
+        }
+        log_warning("Native defragmentation failed for " + path.string() + " (" + info.name +
+                    "); falling back to the generic copy as explicitly allowed "
+                    "(best-effort, inode will change).");
+        GenericDefragmenter generic;
+        outcome = generic.defragment(path, callback, options);
+        outcome.fs = info;
+        outcome.before = result.before;
+    }
+    if (outcome.succeeded()) {
+        // After analysis (P0.2): improved vs unchanged is measured, not assumed.
+        if (analyze_detailed(path, outcome.after) && have_before) {
+            outcome.status = outcome.after.extent_count < result.before.extent_count
+                ? Status::Improved : Status::Unchanged;
+            outcome.message += "; extents " + std::to_string(result.before.extent_count) +
+                               " -> " + std::to_string(outcome.after.extent_count) +
+                               " (ideal " + std::to_string(outcome.after.ideal_extent_count) + ")";
+        }
+        log_info(path.string() + ": " + outcome.message);
+    }
+    return outcome;
+}
+
+bool defragment_file(const fs::path& path, ProgressCallback callback) {
+    return defragment_file(path, callback, Options{}).succeeded();
+}
 } // namespace DefragCore

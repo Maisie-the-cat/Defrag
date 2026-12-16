@@ -1,0 +1,8 @@
+/defrag
+/core_tests
+/xattr_tests
+/core_tests_asan
+/xattr_tests_asan
+*.o
+/defrag-test-*/
+/defrag-loop-tests.*/
