@@ -915,20 +915,26 @@ std::string resolve_xfs_fsr() {
     };
     const char* fixed[] = {"/usr/sbin/xfs_fsr", "/sbin/xfs_fsr",
                            "/usr/bin/xfs_fsr", "/bin/xfs_fsr"};
+    if (geteuid() == 0) {
+        for (const char* candidate : fixed)
+            if (usable(candidate)) return candidate;
+        return {};
+    }
+    // Non-root: PATH first (per-user installs and tests), then fixed dirs.
+    const char* path_env = std::getenv("PATH");
+    if (path_env) {
+        std::string rest = path_env;
+        while (!rest.empty()) {
+            const std::size_t colon = rest.find(':');
+            std::string dir = rest.substr(0, colon);
+            rest = colon == std::string::npos ? std::string{} : rest.substr(colon + 1);
+            if (dir.empty()) dir = ".";
+            const std::string candidate = dir + "/xfs_fsr";
+            if (usable(candidate)) return candidate;
+        }
+    }
     for (const char* candidate : fixed)
         if (usable(candidate)) return candidate;
-    if (geteuid() == 0) return {};
-    const char* path_env = std::getenv("PATH");
-    if (!path_env) return {};
-    std::string rest = path_env;
-    while (!rest.empty()) {
-        const std::size_t colon = rest.find(':');
-        std::string dir = rest.substr(0, colon);
-        rest = colon == std::string::npos ? std::string{} : rest.substr(colon + 1);
-        if (dir.empty()) dir = ".";
-        const std::string candidate = dir + "/xfs_fsr";
-        if (usable(candidate)) return candidate;
-    }
     return {};
 }
 } // namespace
