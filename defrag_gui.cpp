@@ -403,7 +403,10 @@ void process_path_gui(const fs::path& path) {
             state.bytes_before_current = bytes_done;
         }
         const DefragCore::FsInfo info = DefragCore::detect_filesystem(file);
-        set_status("Processing " + info.name + "...", file.filename().string());
+        const DefragCore::StorageInfo storage = DefragCore::detect_storage(file);
+        set_status("Processing " + info.name + " on " +
+                       DefragCore::storage_kind_name(storage.kind) + " storage...",
+                   file.filename().string());
         const DefragCore::Result result =
             DefragCore::defragment_file(file, progress_callback_ui, g_options);
         const bool ok = result.succeeded();
@@ -470,6 +473,24 @@ const char* status_name(DefragCore::Status status) {
     return "failed";
 }
 
+std::string storage_json_fields(const DefragCore::StorageInfo& st) {
+    std::string out = ",\"storage\":\"" +
+        DefragCore::storage_kind_name(st.kind) +
+        "\",\"storage_device\":\"" + json_escape(st.device) +
+        "\",\"is_ssd\":" + (st.is_solid_state && !st.is_nvme ? "true" : "false") +
+        ",\"is_nvme\":" + (st.is_nvme ? "true" : "false") +
+        ",\"is_solid_state\":" + (st.is_solid_state ? "true" : "false") +
+        ",\"rotational\":" +
+        (st.rotational < 0 ? std::string("null") : (st.rotational ? "true" : "false")) +
+        ",\"underlying_devices\":[";
+    for (size_t i = 0; i < st.underlying_devices.size(); ++i) {
+        if (i) out += ",";
+        out += "\"" + json_escape(st.underlying_devices[i]) + "\"";
+    }
+    out += "]";
+    return out;
+}
+
 // Non-interactive modes (P3): --check (analysis), --dry-run (plan only),
 // --batch (defragment without ncurses; used by loop-image tests and
 // scripts). --report-json emits one JSON object per file for scripting.
@@ -496,6 +517,7 @@ int run_batch(const fs::path& path, bool check_mode, bool report_json) {
                 continue;
             }
             const DefragCore::FsInfo info = DefragCore::detect_filesystem(file);
+            const DefragCore::StorageInfo storage = DefragCore::detect_storage(file);
             if (report_json) {
                 std::cout << "{\"path\":\"" << json_escape(file.string())
                           << "\",\"filesystem\":\"" << json_escape(info.name)
@@ -505,13 +527,17 @@ int run_batch(const fs::path& path, bool check_mode, bool report_json) {
                           << ",\"blocks\":" << a.total_blocks
                           << ",\"fragmented\":" << (a.fragmented ? "true" : "false")
                           << ",\"metric\":\"" << (a.data_runs_metric ? "data-runs" : "extents")
-                          << "\",\"shared\":" << (a.shared ? "true" : "false") << "}\n";
+                          << "\",\"shared\":" << (a.shared ? "true" : "false")
+                          << storage_json_fields(storage) << "}\n";
             } else {
                 std::cout << file.string() << " [" << info.name << "]: "
                           << a.extent_count << (a.data_runs_metric ? " data runs" : " extents")
                           << " (ideal " << a.ideal_extent_count << ", " << a.total_blocks
                           << " blocks) — " << (a.fragmented ? "fragmented" : "contiguous")
-                          << (a.shared ? ", reflink-shared" : "") << '\n';
+                          << (a.shared ? ", reflink-shared" : "")
+                          << ", storage " << DefragCore::storage_kind_name(storage.kind)
+                          << (storage.device.empty() ? "" : " (" + storage.device + ")")
+                          << '\n';
             }
             continue;
         }
@@ -523,10 +549,12 @@ int run_batch(const fs::path& path, bool check_mode, bool report_json) {
                       << "\",\"status\":\"" << status_name(r.status)
                       << "\",\"extents_before\":" << r.before.extent_count
                       << ",\"extents_after\":" << r.after.extent_count
+                      << storage_json_fields(r.storage)
                       << ",\"message\":\"" << json_escape(r.message) << "\"}\n";
         } else {
-            std::cout << file.string() << " [" << r.fs.name << "/" << r.handler << "]: "
-                      << status_name(r.status) << " — " << r.message << '\n';
+            std::cout << file.string() << " [" << r.fs.name << "/" << r.handler
+                      << ", storage " << DefragCore::storage_kind_name(r.storage.kind)
+                      << "]: " << status_name(r.status) << " — " << r.message << '\n';
         }
         if (!r.succeeded()) ++failures;
     }
@@ -547,6 +575,9 @@ void print_usage(std::ostream& out, const char* prog) {
         << "                native handler fails, and on unrecognised filesystems\n"
         << "                (changes the inode; no contiguity guarantee)\n"
         << "  --force       Run even when a file is already at its ideal extent count\n"
+        << "  --allow-solid-state\n"
+        << "                Allow the generic copy-and-rename on SSD/NVMe/flash\n"
+        << "                media (refused by default; native handlers warn and run)\n"
         << "  --recursive   Recurse into directories (default)\n"
         << "  --verbose     Enable verbose logging\n"
         << "  --help        Show this help and exit\n"
@@ -587,6 +618,8 @@ int main(int argc, char* argv[]) {
             g_options.allow_generic_fallback = true;
         } else if (arg == "--force") {
             g_options.force = true;
+        } else if (arg == "--allow-solid-state") {
+            g_options.allow_solid_state = true;
         } else if (arg == "--recursive" || arg == "-r") {
             // Default behaviour for directories; accepted explicitly.
         } else if (arg == "--verbose" || arg == "-v") {

@@ -4,6 +4,17 @@ All notable changes to Universal Defrag are recorded here.
 
 ## Unreleased
 
+### Storage-media detection (temp branch)
+
+- SSD/NVMe/rotational detection for the device backing each file, via
+  sysfs (`queue/rotational`, NVMe naming/transport, partition-to-disk
+  mapping, dm/LVM/RAID slave walking; mixed/virtual/unknown labelled).
+  Surfaced in `--check`, batch, GUI and `--report-json` output. Generic
+  copy-and-rename is refused on solid-state media unless
+  `--allow-solid-state` is passed; native handlers warn and run.
+  Fake-sysfs unit tests cover NVMe, SATA SSD, HDD, mixed dm, loop and
+  unknown devices.
+
 ### Filesystem handlers and analysis (P0–P3)
 
 - Fixed ext4 `EXT4_IOC_MOVE_EXT` units (blocks, not bytes), with donor

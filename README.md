@@ -55,6 +55,22 @@ holes, ownership, mode, timestamps and xattrs, fsyncs, and atomically
 renames; any metadata it cannot preserve aborts without replacing the
 source.
 
+### Storage-media detection (SSD / NVMe)
+
+The device backing each file's filesystem is classified from sysfs
+(`st_dev` -> `/sys/dev/block`, partition mapped to its parent disk,
+`queue/rotational`, NVMe device naming/transport, eMMC/SD flash), walking
+dm/LVM/RAID `slaves` so a stack is classified by its real underlying
+devices: `rotational`, `ssd`, `nvme`, `mixed` (both media underneath),
+`virtual` (loop/ram), or `unknown` when sysfs cannot answer (memory,
+network or stacked filesystems) — never guessed. The result is shown in
+`--check`, batch and GUI output and as `storage`, `storage_device`,
+`is_ssd`, `is_nvme`, `is_solid_state`, `rotational` and
+`underlying_devices` fields in `--report-json` output. On solid-state
+media native handlers run with a write-endurance warning, but the generic
+copy-and-rename (a whole-file rewrite) is refused unless
+`--allow-solid-state` is passed.
+
 Direct block-device defragmentation is **not** implemented and will not
 be: moving blocks below the filesystem breaks extent pointers, checksums,
 journals, CoW/reflink accounting and crash consistency. This tool operates
@@ -91,6 +107,7 @@ The `make check` target (`sanitizers` is an alias) rebuilds both test suites wit
 ./defrag --dry-run /path/to/directory
 ./defrag --batch --report-json /path/to/file
 ./defrag --allow-generic-fallback /path/to/file
+./defrag --allow-solid-state /path/to/file
 ./defrag --recursive /path/to/directory
 ./defrag --verbose /path/to/file
 ./defrag --help
@@ -102,13 +119,16 @@ The program scans directories recursively. Press `q` to leave the UI; an in-prog
 ### Flags
 
 - `--check`, `-c`: analyse only. Reports merged extent count, ideal count,
-  block total and fragmented/contiguous, without defragmenting.
+  block total, fragmented/contiguous and detected storage media, without
+  defragmenting.
 - `--dry-run`: report the handler and plan per file; write nothing.
 - `--batch`: defragment without the ncurses UI (scripts and tests).
 - `--report-json`: one JSON object per file in check/dry-run/batch modes.
 - `--allow-generic-fallback`: opt in to the best-effort copy-and-rename
   after native failure, and on refused/unrecognised filesystems.
 - `--force`: run even when a file is already at its ideal extent count.
+- `--allow-solid-state`: allow the generic copy-and-rename on SSD/NVMe/flash
+  media (refused by default there; native handlers warn and run).
 - `--recursive`, `-r`: process directories recursively (default).
 - `--verbose`, `-v`: verbose logging.
 - `--help`, `-h`, `--version`: usage / version and exit.

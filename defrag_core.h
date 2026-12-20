@@ -69,6 +69,26 @@ struct Analysis {
     bool not_aligned = false;
 };
 
+// Storage-media detection for the device backing a path's filesystem.
+// Kind is aggregated over underlying devices for dm/LVM/RAID (slaves):
+// Mixed means solid-state and rotational devices are both present, so no
+// single-medium claim is made. Unknown means sysfs gave no usable answer
+// (e.g. anonymous btrfs st_dev, network/memory filesystem); never guessed.
+enum class StorageKind { Unknown, Rotational, Ssd, Nvme, Mixed, Virtual };
+
+struct StorageInfo {
+    bool detection_ok = false;
+    StorageKind kind = StorageKind::Unknown;
+    bool is_solid_state = false;  // SSD, NVMe or flash (incl. mixed-solid)
+    bool is_nvme = false;
+    int rotational = -1;          // 1 rotational, 0 solid-state, -1 unknown/mixed
+    std::string device;           // e.g. "nvme0n1p2", "sda1", "dm-0"
+    std::string disk;             // parent disk for a partition, else device
+    std::string transport;        // "nvme", "sata", ... where sysfs exposes it
+    std::vector<std::string> underlying_devices;  // dm/md slaves, recursively
+    std::string note;
+};
+
 struct Options {
     // P0: native failure no longer silently downgrades to the inode-changing
     // generic copy. The copy fallback after a native failure, and generic
@@ -76,6 +96,10 @@ struct Options {
     bool allow_generic_fallback = false;
     bool dry_run = false;   // analyse and report the plan; write nothing
     bool force = false;     // run even when already at the ideal extent count
+    // Solid-state media: native handlers proceed with a warning, but the
+    // generic copy (whole-file rewrite) is refused on SSD/NVMe/flash
+    // unless this explicit override is given.
+    bool allow_solid_state = false;
     int xfs_timeout_seconds = 1800;  // xfs_fsr timeout; 0 disables
 };
 
@@ -85,6 +109,7 @@ struct Result {
     std::string handler;   // "ext4", "btrfs", "xfs", "f2fs", "generic", "none"
     std::string message;
     FsInfo fs;
+    StorageInfo storage;
     Analysis before;
     Analysis after;
     bool preserves_inode = false;
@@ -119,6 +144,14 @@ struct MoveChunk { std::uint64_t orig_start; std::uint64_t donor_start; std::uin
 std::vector<MoveChunk> plan_ext4_moves(std::uint64_t total_blocks,
                                        std::uint64_t max_chunk_blocks);
 
+// Storage-media detection. sysfs_root is injectable for unit tests with a
+// fake sysfs tree; production callers use the default "/sys".
+StorageInfo detect_storage(const std::filesystem::path& path,
+                           const std::filesystem::path& sysfs_root = "/sys",
+                           const std::filesystem::path& mounts_path = "/proc/mounts");
+StorageInfo detect_storage_for_device(unsigned major_number, unsigned minor_number,
+                                      const std::filesystem::path& sysfs_root = "/sys");
+std::string storage_kind_name(StorageKind kind);
 // Rotational-media probe for SSD/flash guidance (P3). Returns 1 rotational,
 // 0 solid-state/flash, -1 unknown.
 int media_rotational(const std::filesystem::path& path);
