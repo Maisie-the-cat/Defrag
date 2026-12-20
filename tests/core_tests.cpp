@@ -287,6 +287,102 @@ int main() {
         CHECK(r.handler == "xfs");
     }
 
+
+    // --- Storage detection with a fake sysfs tree (no real disks) ---
+    {
+        const fs::path sysfs = dir / "sysfs";
+        auto make_disk = [&](const std::string& disk, const std::string& rotational,
+                             const std::string& partition = "") {
+            const fs::path disk_dir = sysfs / "devices" / "block" / disk;
+            fs::create_directories(disk_dir / "queue");
+            write_file(disk_dir / "queue" / "rotational", rotational + "\n");
+            fs::create_directories(sysfs / "class" / "block");
+            std::error_code ec;
+            fs::create_directory_symlink(disk_dir, sysfs / "class" / "block" / disk, ec);
+            if (ec) throw std::runtime_error("fake sysfs symlink failed");
+            if (!partition.empty()) {
+                const fs::path part_dir = disk_dir / partition;
+                fs::create_directories(part_dir);
+                write_file(part_dir / "partition", "1\n");
+                fs::create_directory_symlink(part_dir,
+                                             sysfs / "class" / "block" / partition, ec);
+                if (ec) throw std::runtime_error("fake sysfs symlink failed");
+            }
+        };
+        auto link_dev = [&](unsigned major_number, unsigned minor_number,
+                            const std::string& name) {
+            fs::create_directories(sysfs / "dev" / "block");
+            std::error_code ec;
+            fs::create_directory_symlink(
+                sysfs / "class" / "block" / name,
+                sysfs / "dev" / "block" /
+                    (std::to_string(major_number) + ":" + std::to_string(minor_number)),
+                ec);
+            if (ec) throw std::runtime_error("fake sysfs symlink failed");
+        };
+        // NVMe partition -> parent disk, NVMe even though rotational file says 0.
+        make_disk("nvme0n1", "0", "nvme0n1p2");
+        link_dev(259, 2, "nvme0n1p2");
+        {
+            const auto st = DefragCore::detect_storage_for_device(259, 2, sysfs);
+            CHECK(st.detection_ok);
+            CHECK(st.kind == DefragCore::StorageKind::Nvme);
+            CHECK(st.is_nvme && st.is_solid_state && st.rotational == 0);
+            CHECK(st.device == "nvme0n1p2" && st.disk == "nvme0n1");
+            CHECK(DefragCore::storage_kind_name(st.kind) == "nvme");
+        }
+        // SATA SSD and rotational HDD by queue/rotational.
+        make_disk("sda", "0", "sda1");
+        link_dev(8, 1, "sda1");
+        {
+            const auto st = DefragCore::detect_storage_for_device(8, 1, sysfs);
+            CHECK(st.kind == DefragCore::StorageKind::Ssd);
+            CHECK(!st.is_nvme && st.is_solid_state && st.disk == "sda");
+        }
+        make_disk("sdb", "1", "sdb1");
+        link_dev(8, 17, "sdb1");
+        {
+            const auto st = DefragCore::detect_storage_for_device(8, 17, sysfs);
+            CHECK(st.kind == DefragCore::StorageKind::Rotational);
+            CHECK(!st.is_solid_state && st.rotational == 1);
+        }
+        // dm/LVM over NVMe + HDD slaves: mixed, never a single-medium claim.
+        {
+            const fs::path dm_dir = sysfs / "devices" / "block" / "dm-0";
+            fs::create_directories(dm_dir / "queue");
+            write_file(dm_dir / "queue" / "rotational", "0\n");
+            fs::create_directories(dm_dir / "slaves");
+            std::error_code ec;
+            fs::create_directory_symlink(sysfs / "class" / "block" / "nvme0n1p2",
+                                         dm_dir / "slaves" / "nvme0n1p2", ec);
+            CHECK(!ec);
+            fs::create_directory_symlink(sysfs / "class" / "block" / "sdb1",
+                                         dm_dir / "slaves" / "sdb1", ec);
+            CHECK(!ec);
+            fs::create_directory_symlink(dm_dir, sysfs / "class" / "block" / "dm-0", ec);
+            CHECK(!ec);
+            link_dev(253, 0, "dm-0");
+            const auto st = DefragCore::detect_storage_for_device(253, 0, sysfs);
+            CHECK(st.kind == DefragCore::StorageKind::Mixed);
+            CHECK(st.is_nvme && st.is_solid_state && st.rotational == -1);
+            CHECK(st.underlying_devices.size() == 2);
+        }
+        // Loop device: virtual, backing media unknown, not claimed solid.
+        make_disk("loop0", "0");
+        link_dev(7, 0, "loop0");
+        {
+            const auto st = DefragCore::detect_storage_for_device(7, 0, sysfs);
+            CHECK(st.kind == DefragCore::StorageKind::Virtual);
+            CHECK(!st.is_solid_state && st.rotational == -1);
+        }
+        // Missing device: unknown, no guess.
+        {
+            const auto st = DefragCore::detect_storage_for_device(999, 999, sysfs);
+            CHECK(!st.detection_ok);
+            CHECK(st.kind == DefragCore::StorageKind::Unknown);
+        }
+    }
+
     std::cout << "Core regression tests passed\n";
     return 0;
 }
