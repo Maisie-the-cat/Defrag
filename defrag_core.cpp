@@ -319,10 +319,12 @@ void classify_block_device(const fs::path& sysfs_root, const std::string& name,
     std::error_code ec;
     // Prefer /sys/class/block/<name> (stable name); fall back to the
     // canonical dev/block target's directory.
+    // Real sysfs exposes both /sys/class/block/<name> and the legacy
+    // /sys/block/<name> symlink; accept either.
     fs::path dir = sysfs_root / "class" / "block" / name;
     if (!fs::exists(dir, ec)) {
-        // Slaves entries are symlinks to the real device directory.
         ec.clear();
+        dir = sysfs_root / "block" / name;
         if (!fs::exists(dir, ec)) return;
     }
     const fs::path canonical = fs::canonical(dir, ec);
@@ -522,14 +524,19 @@ StorageInfo detect_storage(const fs::path& path, const fs::path& sysfs_root,
         std::string candidate;
         const std::string base = fs::path(best_source).filename().string();
         std::error_code name_ec;
-        if (fs::exists(sysfs_root / "class" / "block" / base, name_ec)) {
+        if (fs::exists(sysfs_root / "class" / "block" / base, name_ec) ||
+            fs::exists(sysfs_root / "block" / base, name_ec)) {
             candidate = base;
         } else {
-            const fs::path class_block = sysfs_root / "class" / "block";
-            for (const auto& entry : fs::directory_iterator(class_block, name_ec)) {
-                if (read_trimmed(entry.path() / "dm" / "name") == base) {
-                    candidate = entry.path().filename().string();
-                    break;
+            for (const fs::path& class_block :
+                 {sysfs_root / "class" / "block", sysfs_root / "block"}) {
+                if (!candidate.empty()) break;
+                name_ec.clear();
+                for (const auto& entry : fs::directory_iterator(class_block, name_ec)) {
+                    if (read_trimmed(entry.path() / "dm" / "name") == base) {
+                        candidate = entry.path().filename().string();
+                        break;
+                    }
                 }
             }
         }
